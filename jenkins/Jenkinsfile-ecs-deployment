@@ -1,0 +1,337 @@
+pipeline {
+    agent any
+    
+    environment {
+        AWS_REGION = 'us-west-2'
+        ECR_REGISTRY = '123456789012.dkr.ecr.us-west-2.amazonaws.com'
+        ECR_REPOSITORY = 'demo-app'
+        ECS_CLUSTER = 'demo-cluster'
+        ECS_SERVICE = 'demo-service'
+        TASK_DEFINITION_FAMILY = 'demo-app-task'
+        IMAGE_TAG = "${env.GIT_COMMIT.take(8)}"
+        AWS_CREDENTIALS = credentials('aws-credentials')
+    }
+    
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+        
+        stage('Setup AWS CLI') {
+            steps {
+                sh '''
+                    curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+                    unzip awscliv2.zip
+                    sudo ./aws/install
+                    aws --version
+                '''
+            }
+        }
+        
+        stage('Build Application') {
+            steps {
+                sh '''
+                    npm ci
+                    npm run test
+                    npm run build
+                '''
+            }
+        }
+        
+        stage('ECR Login & Build Image') {
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-credentials']]) {
+                    sh '''
+                        aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${ECR_REGISTRY}
+                        
+                        docker build -t ${ECR_REPOSITORY}:${IMAGE_TAG} .
+                        docker tag ${ECR_REPOSITORY}:${IMAGE_TAG} ${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}
+                        docker tag ${ECR_REPOSITORY}:${IMAGE_TAG} ${ECR_REGISTRY}/${ECR_REPOSITORY}:latest
+                    '''
+                }
+            }
+        }
+        
+        stage('Security Scan') {
+            steps {
+                sh '''
+                    docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+                        aquasec/trivy:latest image \
+                        --exit-code 0 \
+                        --severity HIGH,CRITICAL \
+                        --format json \
+                        --output trivy-report.json \
+                        ${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}
+                '''
+                archiveArtifacts artifacts: 'trivy-report.json'
+            }
+        }
+        
+        stage('Push to ECR') {
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-credentials']]) {
+                    sh '''
+                        docker push ${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}
+                        docker push ${ECR_REGISTRY}/${ECR_REPOSITORY}:latest
+                    '''
+                }
+            }
+        }
+        
+        stage('Update Task Definition') {
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-credentials']]) {
+                    script {
+                        sh '''
+                            TASK_DEFINITION=$(aws ecs describe-task-definition \
+                                --task-definition ${TASK_DEFINITION_FAMILY} \
+                                --region ${AWS_REGION} \
+                                --query 'taskDefinition')
+                            
+                            NEW_TASK_DEFINITION=$(echo $TASK_DEFINITION | jq --arg IMAGE "${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}" \
+                                '.containerDefinitions[0].image = $IMAGE | del(.taskDefinitionArn) | del(.revision) | del(.status) | del(.requiresAttributes) | del(.placementConstraints) | del(.compatibilities) | del(.registeredAt) | del(.registeredBy)')
+                            
+                            echo $NEW_TASK_DEFINITION > new-task-definition.json
+                            
+                            aws ecs register-task-definition \
+                                --region ${AWS_REGION} \
+                                --cli-input-json file://new-task-definition.json
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('Deploy to ECS Development') {
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-credentials']]) {
+                    sh '''
+                        aws ecs update-service \
+                            --region ${AWS_REGION} \
+                            --cluster ${ECS_CLUSTER}-dev \
+                            --service ${ECS_SERVICE}-dev \
+                            --task-definition ${TASK_DEFINITION_FAMILY} \
+                            --desired-count 1
+                        
+                        aws ecs wait services-stable \
+                            --region ${AWS_REGION} \
+                            --cluster ${ECS_CLUSTER}-dev \
+                            --services ${ECS_SERVICE}-dev
+                    '''
+                }
+            }
+        }
+        
+        stage('Integration Tests') {
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-credentials']]) {
+                    sh '''
+                        LOAD_BALANCER_DNS=$(aws elbv2 describe-load-balancers \
+                            --region ${AWS_REGION} \
+                            --names demo-app-dev-alb \
+                            --query 'LoadBalancers[0].DNSName' \
+                            --output text)
+                        
+                        sleep 60
+                        
+                        curl -f http://${LOAD_BALANCER_DNS}/health
+                        
+                        docker run --rm \
+                            -v ${PWD}/tests:/tests \
+                            postman/newman:latest \
+                            run /tests/integration-tests.json \
+                            --env-var baseUrl=http://${LOAD_BALANCER_DNS}
+                    '''
+                }
+            }
+        }
+        
+        stage('Deploy to ECS Staging') {
+            when {
+                anyOf {
+                    branch 'develop'
+                    branch 'main'
+                }
+            }
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-credentials']]) {
+                    sh '''
+                        aws ecs update-service \
+                            --region ${AWS_REGION} \
+                            --cluster ${ECS_CLUSTER}-staging \
+                            --service ${ECS_SERVICE}-staging \
+                            --task-definition ${TASK_DEFINITION_FAMILY} \
+                            --desired-count 2
+                        
+                        aws ecs wait services-stable \
+                            --region ${AWS_REGION} \
+                            --cluster ${ECS_CLUSTER}-staging \
+                            --services ${ECS_SERVICE}-staging
+                    '''
+                }
+            }
+        }
+        
+        stage('Performance Tests') {
+            when {
+                anyOf {
+                    branch 'develop'
+                    branch 'main'
+                }
+            }
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-credentials']]) {
+                    sh '''
+                        STAGING_LB_DNS=$(aws elbv2 describe-load-balancers \
+                            --region ${AWS_REGION} \
+                            --names demo-app-staging-alb \
+                            --query 'LoadBalancers[0].DNSName' \
+                            --output text)
+                        
+                        docker run --rm \
+                            williamyeh/wrk:latest \
+                            wrk -t4 -c100 -d60s --latency http://${STAGING_LB_DNS}/
+                        
+                        docker run --rm \
+                            -v ${PWD}/tests:/tests \
+                            grafana/k6:latest \
+                            run /tests/performance-test.js \
+                            --env BASE_URL=http://${STAGING_LB_DNS}
+                    '''
+                }
+            }
+        }
+        
+        stage('Production Deployment Approval') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    def deployInput = input(
+                        id: 'Deploy',
+                        message: 'Deploy to production?',
+                        parameters: [
+                            choice(choices: ['Deploy', 'Abort'], description: 'Choose action', name: 'action'),
+                            string(defaultValue: '3', description: 'Desired count', name: 'desiredCount')
+                        ]
+                    )
+                    
+                    if (deployInput.action != 'Deploy') {
+                        error('Production deployment aborted by user')
+                    }
+                    
+                    env.PROD_DESIRED_COUNT = deployInput.desiredCount
+                }
+            }
+        }
+        
+        stage('Deploy to ECS Production') {
+            when {
+                branch 'main'
+            }
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-credentials']]) {
+                    sh '''
+                        aws ecs update-service \
+                            --region ${AWS_REGION} \
+                            --cluster ${ECS_CLUSTER}-prod \
+                            --service ${ECS_SERVICE}-prod \
+                            --task-definition ${TASK_DEFINITION_FAMILY} \
+                            --desired-count ${PROD_DESIRED_COUNT} \
+                            --deployment-configuration "maximumPercent=200,minimumHealthyPercent=50"
+                        
+                        aws ecs wait services-stable \
+                            --region ${AWS_REGION} \
+                            --cluster ${ECS_CLUSTER}-prod \
+                            --services ${ECS_SERVICE}-prod
+                    '''
+                }
+            }
+        }
+        
+        stage('Production Health Check') {
+            when {
+                branch 'main'
+            }
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-credentials']]) {
+                    sh '''
+                        PROD_LB_DNS=$(aws elbv2 describe-load-balancers \
+                            --region ${AWS_REGION} \
+                            --names demo-app-prod-alb \
+                            --query 'LoadBalancers[0].DNSName' \
+                            --output text)
+                        
+                        for i in {1..10}; do
+                            curl -f http://${PROD_LB_DNS}/health
+                            sleep 30
+                        done
+                        
+                        aws cloudwatch put-metric-data \
+                            --region ${AWS_REGION} \
+                            --namespace "Demo/Deployments" \
+                            --metric-data MetricName=DeploymentSuccess,Value=1,Unit=Count
+                    '''
+                }
+            }
+        }
+        
+        stage('Rollback on Failure') {
+            when {
+                not { 
+                    expression { 
+                        currentBuild.result == null || currentBuild.result == 'SUCCESS' 
+                    }
+                }
+            }
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-credentials']]) {
+                    sh '''
+                        PREVIOUS_TASK_DEF=$(aws ecs describe-services \
+                            --region ${AWS_REGION} \
+                            --cluster ${ECS_CLUSTER}-prod \
+                            --services ${ECS_SERVICE}-prod \
+                            --query 'services[0].deployments[1].taskDefinition' \
+                            --output text)
+                        
+                        if [ "$PREVIOUS_TASK_DEF" != "None" ]; then
+                            aws ecs update-service \
+                                --region ${AWS_REGION} \
+                                --cluster ${ECS_CLUSTER}-prod \
+                                --service ${ECS_SERVICE}-prod \
+                                --task-definition $PREVIOUS_TASK_DEF
+                        fi
+                    '''
+                }
+            }
+        }
+    }
+    
+    post {
+        always {
+            sh '''
+                docker system prune -f
+                rm -f new-task-definition.json
+                rm -f awscliv2.zip
+                rm -rf aws/
+            '''
+        }
+        success {
+            slackSend(
+                channel: '#deployments',
+                color: 'good',
+                message: "ECS deployment successful: ${ECR_REPOSITORY}:${IMAGE_TAG} deployed to ${env.BRANCH_NAME == 'main' ? 'production' : 'staging'}"
+            )
+        }
+        failure {
+            slackSend(
+                channel: '#deployments',
+                color: 'danger',
+                message: "ECS deployment failed: ${env.BUILD_URL}"
+            )
+        }
+    }
+}

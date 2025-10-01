@@ -1,0 +1,455 @@
+stages:
+  - build
+  - test
+  - security
+  - package
+  - deploy-dev
+  - deploy-staging
+  - deploy-prod
+  - monitoring
+
+variables:
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+  REGISTRY: $CI_REGISTRY
+  IMAGE_NAME: $CI_PROJECT_PATH
+  IMAGE_TAG: $CI_COMMIT_SHA
+  KUBE_NAMESPACE_DEV: demo-dev
+  KUBE_NAMESPACE_STAGING: demo-staging
+  KUBE_NAMESPACE_PROD: demo-prod
+  HELM_CHART_VERSION: "1.0.0"
+
+services:
+  - docker:27.0-dind
+
+.kubectl_config: &kubectl_config
+  - echo $KUBECONFIG_B64 | base64 -d > kubeconfig
+  - export KUBECONFIG=kubeconfig
+  - kubectl version --client
+
+.docker_login: &docker_login
+  - echo $CI_REGISTRY_PASSWORD | docker login -u $CI_REGISTRY_USER --password-stdin $CI_REGISTRY
+
+build-app:
+  stage: build
+  image: docker:27.0
+  before_script:
+    - *docker_login
+  script:
+    - docker build --target test -t $REGISTRY/$IMAGE_NAME:test-$IMAGE_TAG .
+    - docker build --target production -t $REGISTRY/$IMAGE_NAME:$IMAGE_TAG .
+    - docker push $REGISTRY/$IMAGE_NAME:test-$IMAGE_TAG
+    - docker push $REGISTRY/$IMAGE_NAME:$IMAGE_TAG
+  only:
+    - branches
+    - tags
+
+unit-tests:
+  stage: test
+  image: docker:27.0
+  script:
+    - docker pull $REGISTRY/$IMAGE_NAME:test-$IMAGE_TAG
+    - docker run --rm 
+      -v $PWD/coverage:/app/coverage 
+      $REGISTRY/$IMAGE_NAME:test-$IMAGE_TAG npm test -- --coverage
+  coverage: '/Lines\s*:\s*(\d+\.\d+)%/'
+  artifacts:
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage/cobertura-coverage.xml
+    paths:
+      - coverage/
+    expire_in: 1 week
+  dependencies:
+    - build-app
+
+integration-tests:
+  stage: test
+  image: docker:27.0
+  services:
+    - postgres:15-alpine
+    - redis:7-alpine
+  variables:
+    POSTGRES_DB: testdb
+    POSTGRES_USER: testuser
+    POSTGRES_PASSWORD: testpass
+    DATABASE_URL: "postgresql://testuser:testpass@postgres:5432/testdb"
+    REDIS_URL: "redis://redis:6379"
+  script:
+    - docker pull $REGISTRY/$IMAGE_NAME:test-$IMAGE_TAG
+    - docker run --rm --network host
+      -e DATABASE_URL=$DATABASE_URL
+      -e REDIS_URL=$REDIS_URL
+      $REGISTRY/$IMAGE_NAME:test-$IMAGE_TAG npm run test:integration
+  dependencies:
+    - build-app
+  only:
+    - merge_requests
+    - main
+    - develop
+
+security-scan:
+  stage: security
+  image: docker:27.0
+  script:
+    - docker pull $REGISTRY/$IMAGE_NAME:$IMAGE_TAG
+    - docker run --rm -v /var/run/docker.sock:/var/run/docker.sock
+      aquasec/trivy:latest image
+      --format json
+      --output trivy-report.json
+      --severity HIGH,CRITICAL
+      $REGISTRY/$IMAGE_NAME:$IMAGE_TAG
+  artifacts:
+    reports:
+      container_scanning: trivy-report.json
+    expire_in: 1 week
+  dependencies:
+    - build-app
+
+k8s-manifest-validation:
+  stage: security
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache curl
+    - curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+    - chmod +x kubectl && mv kubectl /usr/local/bin/
+    - curl -L https://github.com/instrumenta/kubeval/releases/latest/download/kubeval-linux-amd64.tar.gz | tar xz
+    - chmod +x kubeval && mv kubeval /usr/local/bin/
+  script:
+    - kubectl --dry-run=client apply -f k8s/
+    - kubeval k8s/*.yaml
+    - find k8s/ -name "*.yaml" -exec kubectl --dry-run=client apply -f {} \;
+  only:
+    - merge_requests
+    - main
+    - develop
+
+helm-lint:
+  stage: security
+  image: alpine/helm:latest
+  script:
+    - helm lint ./helm/demo-app
+    - helm template demo-app ./helm/demo-app --values ./helm/demo-app/values-dev.yaml > rendered-dev.yaml
+    - helm template demo-app ./helm/demo-app --values ./helm/demo-app/values-staging.yaml > rendered-staging.yaml
+    - helm template demo-app ./helm/demo-app --values ./helm/demo-app/values-prod.yaml > rendered-prod.yaml
+  artifacts:
+    paths:
+      - rendered-*.yaml
+    expire_in: 1 week
+  only:
+    - merge_requests
+    - main
+
+package-helm:
+  stage: package
+  image: alpine/helm:latest
+  script:
+    - helm package ./helm/demo-app --version $HELM_CHART_VERSION --app-version $IMAGE_TAG
+    - helm repo index . --url https://charts.demo-app.com
+  artifacts:
+    paths:
+      - "*.tgz"
+      - index.yaml
+    expire_in: 1 month
+  only:
+    - main
+    - tags
+
+deploy-dev:
+  stage: deploy-dev
+  image: bitnami/kubectl:latest
+  before_script:
+    - *kubectl_config
+  script:
+    - kubectl create namespace $KUBE_NAMESPACE_DEV --dry-run=client -o yaml | kubectl apply -f -
+    - kubectl create secret docker-registry regcred
+      --namespace=$KUBE_NAMESPACE_DEV
+      --docker-server=$CI_REGISTRY
+      --docker-username=$CI_REGISTRY_USER
+      --docker-password=$CI_REGISTRY_PASSWORD
+      --dry-run=client -o yaml | kubectl apply -f -
+    - |
+      cat <<EOF | kubectl apply -f -
+      apiVersion: kustomize.config.k8s.io/v1beta1
+      kind: Kustomization
+      namespace: $KUBE_NAMESPACE_DEV
+      resources:
+      - k8s/base
+      patchesStrategicMerge:
+      - k8s/overlays/dev/deployment-patch.yaml
+      images:
+      - name: demo-app
+        newName: $REGISTRY/$IMAGE_NAME
+        newTag: $IMAGE_TAG
+      EOF
+    - kubectl apply -k .
+    - kubectl -n $KUBE_NAMESPACE_DEV rollout status deployment/demo-app
+    - kubectl -n $KUBE_NAMESPACE_DEV get pods,svc,ingress
+  environment:
+    name: development
+    url: https://dev.demo-app.com
+    kubernetes:
+      namespace: $KUBE_NAMESPACE_DEV
+  dependencies:
+    - build-app
+  only:
+    - develop
+
+smoke-test-dev:
+  stage: deploy-dev
+  image: curlimages/curl:latest
+  script:
+    - sleep 60
+    - curl -f https://dev.demo-app.com/health
+    - curl -f https://dev.demo-app.com/api/status
+  dependencies:
+    - deploy-dev
+  only:
+    - develop
+
+deploy-staging:
+  stage: deploy-staging
+  image: alpine/helm:latest
+  before_script:
+    - echo $KUBECONFIG_STAGING | base64 -d > kubeconfig
+    - export KUBECONFIG=kubeconfig
+  script:
+    - helm upgrade --install demo-app ./helm/demo-app
+      --namespace $KUBE_NAMESPACE_STAGING
+      --create-namespace
+      --values ./helm/demo-app/values-staging.yaml
+      --set image.repository=$REGISTRY/$IMAGE_NAME
+      --set image.tag=$IMAGE_TAG
+      --set replicaCount=2
+      --wait --timeout=300s
+    - kubectl -n $KUBE_NAMESPACE_STAGING rollout status deployment/demo-app
+  environment:
+    name: staging
+    url: https://staging.demo-app.com
+    kubernetes:
+      namespace: $KUBE_NAMESPACE_STAGING
+  dependencies:
+    - build-app
+  when: manual
+  only:
+    - main
+
+load-test-staging:
+  stage: deploy-staging
+  image: williamyeh/wrk:latest
+  script:
+    - sleep 120
+    - wrk -t4 -c100 -d60s --latency https://staging.demo-app.com/
+  dependencies:
+    - deploy-staging
+  allow_failure: true
+  only:
+    - main
+
+security-test-staging:
+  stage: deploy-staging
+  image: owasp/zap2docker-stable:latest
+  script:
+    - zap-baseline.py -t https://staging.demo-app.com -J zap-report.json
+  artifacts:
+    reports:
+      dast: zap-report.json
+    expire_in: 1 week
+  dependencies:
+    - deploy-staging
+  allow_failure: true
+  only:
+    - main
+
+deploy-production:
+  stage: deploy-prod
+  image: alpine/helm:latest
+  before_script:
+    - echo $KUBECONFIG_PRODUCTION | base64 -d > kubeconfig
+    - export KUBECONFIG=kubeconfig
+  script:
+    - |
+      helm upgrade --install demo-app ./helm/demo-app \
+        --namespace $KUBE_NAMESPACE_PROD \
+        --create-namespace \
+        --values ./helm/demo-app/values-prod.yaml \
+        --set image.repository=$REGISTRY/$IMAGE_NAME \
+        --set image.tag=$IMAGE_TAG \
+        --set replicaCount=5 \
+        --set resources.requests.memory=512Mi \
+        --set resources.requests.cpu=250m \
+        --set resources.limits.memory=1Gi \
+        --set resources.limits.cpu=500m \
+        --set autoscaling.enabled=true \
+        --set autoscaling.minReplicas=5 \
+        --set autoscaling.maxReplicas=20 \
+        --set autoscaling.targetCPUUtilizationPercentage=70 \
+        --wait --timeout=600s
+    - kubectl -n $KUBE_NAMESPACE_PROD rollout status deployment/demo-app
+    - kubectl -n $KUBE_NAMESPACE_PROD get pods,svc,ingress,hpa
+  environment:
+    name: production
+    url: https://demo-app.com
+    kubernetes:
+      namespace: $KUBE_NAMESPACE_PROD
+  dependencies:
+    - build-app
+  when: manual
+  only:
+    - main
+    - /^v\d+\.\d+\.\d+$/
+
+canary-deploy-production:
+  stage: deploy-prod
+  image: alpine/helm:latest
+  before_script:
+    - echo $KUBECONFIG_PRODUCTION | base64 -d > kubeconfig
+    - export KUBECONFIG=kubeconfig
+  script:
+    - |
+      helm upgrade --install demo-app-canary ./helm/demo-app \
+        --namespace $KUBE_NAMESPACE_PROD \
+        --values ./helm/demo-app/values-prod.yaml \
+        --set image.repository=$REGISTRY/$IMAGE_NAME \
+        --set image.tag=$IMAGE_TAG \
+        --set nameOverride=demo-app-canary \
+        --set replicaCount=1 \
+        --set service.name=demo-app-canary \
+        --wait --timeout=300s
+    - kubectl -n $KUBE_NAMESPACE_PROD patch service demo-app-main -p '{"spec":{"selector":{"version":"stable"}}}'
+    - kubectl -n $KUBE_NAMESPACE_PROD label deployment demo-app version=stable
+    - kubectl -n $KUBE_NAMESPACE_PROD label deployment demo-app-canary version=canary
+    - |
+      cat <<EOF | kubectl apply -f -
+      apiVersion: networking.istio.io/v1beta1
+      kind: VirtualService
+      metadata:
+        name: demo-app-canary
+        namespace: $KUBE_NAMESPACE_PROD
+      spec:
+        hosts:
+        - demo-app.com
+        http:
+        - match:
+          - headers:
+              canary:
+                exact: "true"
+          route:
+          - destination:
+              host: demo-app-canary
+        - route:
+          - destination:
+              host: demo-app-main
+            weight: 90
+          - destination:
+              host: demo-app-canary
+            weight: 10
+      EOF
+  environment:
+    name: production-canary
+    url: https://demo-app.com
+  when: manual
+  only:
+    - main
+
+promote-canary:
+  stage: deploy-prod
+  image: alpine/helm:latest
+  before_script:
+    - echo $KUBECONFIG_PRODUCTION | base64 -d > kubeconfig
+    - export KUBECONFIG=kubeconfig
+  script:
+    - kubectl -n $KUBE_NAMESPACE_PROD patch deployment demo-app --type='merge' -p='{"spec":{"template":{"spec":{"containers":[{"name":"demo-app","image":"'$REGISTRY/$IMAGE_NAME:$IMAGE_TAG'"}]}}}}'
+    - kubectl -n $KUBE_NAMESPACE_PROD rollout status deployment/demo-app
+    - kubectl -n $KUBE_NAMESPACE_PROD delete deployment demo-app-canary
+    - kubectl -n $KUBE_NAMESPACE_PROD delete service demo-app-canary
+    - kubectl -n $KUBE_NAMESPACE_PROD delete virtualservice demo-app-canary
+  environment:
+    name: production
+    url: https://demo-app.com
+  when: manual
+  only:
+    - main
+
+rollback-production:
+  stage: deploy-prod
+  image: alpine/helm:latest
+  before_script:
+    - echo $KUBECONFIG_PRODUCTION | base64 -d > kubeconfig
+    - export KUBECONFIG=kubeconfig
+  script:
+    - helm rollback demo-app --namespace $KUBE_NAMESPACE_PROD
+    - kubectl -n $KUBE_NAMESPACE_PROD rollout status deployment/demo-app
+  environment:
+    name: production
+    url: https://demo-app.com
+  when: manual
+  only:
+    - main
+
+health-check:
+  stage: monitoring
+  image: curlimages/curl:latest
+  script:
+    - |
+      for i in {1..10}; do
+        curl -f https://demo-app.com/health
+        sleep 30
+      done
+  dependencies:
+    - deploy-production
+  only:
+    - main
+
+performance-monitoring:
+  stage: monitoring
+  image: grafana/k6:latest
+  script:
+    - k6 run --out json=performance-results.json /tests/performance-test.js
+  artifacts:
+    reports:
+      performance: performance-results.json
+    expire_in: 1 week
+  dependencies:
+    - deploy-production
+  allow_failure: true
+  only:
+    - main
+    - schedules
+
+cleanup-old-images:
+  stage: .post
+  image: docker:27.0
+  before_script:
+    - *docker_login
+  script:
+    - |
+      IMAGES_TO_DELETE=$(docker images --format "table {{.Repository}}:{{.Tag}}" | grep $REGISTRY/$IMAGE_NAME | tail -n +10)
+      for image in $IMAGES_TO_DELETE; do
+        docker rmi $image || true
+      done
+  when: always
+  only:
+    - schedules
+
+notify-deployment:
+  stage: .post
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache curl
+  script:
+    - |
+      if [ "$CI_JOB_STATUS" = "success" ]; then
+        MESSAGE="K8s deployment successful: $CI_PROJECT_NAME:$IMAGE_TAG"
+        COLOR="good"
+      else
+        MESSAGE="K8s deployment failed: $CI_PROJECT_NAME - $CI_PIPELINE_URL"
+        COLOR="danger"
+      fi
+      curl -X POST "$SLACK_WEBHOOK_URL" \
+        -H "Content-Type: application/json" \
+        -d "{\"text\":\"$MESSAGE\",\"color\":\"$COLOR\"}"
+  when: always
+  only:
+    - main

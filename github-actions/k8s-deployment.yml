@@ -1,0 +1,472 @@
+name: Kubernetes Deployment
+
+on:
+  push:
+    branches: [ main, develop ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  KUBE_NAMESPACE_DEV: demo-dev
+  KUBE_NAMESPACE_STAGING: demo-staging
+  KUBE_NAMESPACE_PROD: demo-prod
+
+jobs:
+  build-image:
+    runs-on: ubuntu-latest
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tags }}
+      image-digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=sha,prefix={{branch}}-
+
+      - name: Build and push Docker image
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  validate-manifests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'v1.28.0'
+
+      - name: Validate Kubernetes manifests
+        run: |
+          kubectl --dry-run=client apply -f k8s/
+          
+      - name: Install kubeval
+        run: |
+          curl -L https://github.com/instrumenta/kubeval/releases/latest/download/kubeval-linux-amd64.tar.gz | tar xz
+          sudo mv kubeval /usr/local/bin
+
+      - name: Validate with kubeval
+        run: |
+          find k8s/ -name "*.yaml" -exec kubeval {} \;
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v3
+        with:
+          version: '3.12.0'
+
+      - name: Lint Helm charts
+        run: |
+          helm lint ./helm/demo-app
+          helm template demo-app ./helm/demo-app --values ./helm/demo-app/values-dev.yaml > /tmp/rendered-dev.yaml
+          helm template demo-app ./helm/demo-app --values ./helm/demo-app/values-staging.yaml > /tmp/rendered-staging.yaml
+          helm template demo-app ./helm/demo-app --values ./helm/demo-app/values-prod.yaml > /tmp/rendered-prod.yaml
+          kubeval /tmp/rendered-*.yaml
+
+  security-scan-k8s:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Checkov on Kubernetes manifests
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: k8s/
+          framework: kubernetes
+          output_format: sarif
+          output_file_path: checkov-k8s.sarif
+
+      - name: Upload Checkov results
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: checkov-k8s.sarif
+
+      - name: Run kube-score
+        run: |
+          curl -L https://github.com/zegl/kube-score/releases/latest/download/kube-score_linux_amd64.tar.gz | tar xz
+          sudo mv kube-score /usr/local/bin
+          find k8s/ -name "*.yaml" -exec kube-score score {} \;
+
+  deploy-dev:
+    runs-on: ubuntu-latest
+    needs: [build-image, validate-manifests]
+    if: github.ref == 'refs/heads/develop'
+    environment:
+      name: development
+      url: https://dev.demo-app.com
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'v1.28.0'
+
+      - name: Configure kubectl for development
+        run: |
+          echo "${{ secrets.KUBECONFIG_DEV }}" | base64 -d > kubeconfig
+          export KUBECONFIG=kubeconfig
+          kubectl config current-context
+
+      - name: Create namespace
+        run: |
+          export KUBECONFIG=kubeconfig
+          kubectl create namespace ${{ env.KUBE_NAMESPACE_DEV }} --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Create image pull secret
+        run: |
+          export KUBECONFIG=kubeconfig
+          kubectl create secret docker-registry regcred \
+            --namespace=${{ env.KUBE_NAMESPACE_DEV }} \
+            --docker-server=${{ env.REGISTRY }} \
+            --docker-username=${{ github.actor }} \
+            --docker-password=${{ secrets.GITHUB_TOKEN }} \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Deploy with Kustomize
+        run: |
+          export KUBECONFIG=kubeconfig
+          cd k8s/overlays/dev
+          kustomize edit set image demo-app=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          kustomize build . | kubectl apply -f -
+
+      - name: Wait for deployment
+        run: |
+          export KUBECONFIG=kubeconfig
+          kubectl -n ${{ env.KUBE_NAMESPACE_DEV }} rollout status deployment/demo-app --timeout=300s
+
+      - name: Get deployment status
+        run: |
+          export KUBECONFIG=kubeconfig
+          kubectl -n ${{ env.KUBE_NAMESPACE_DEV }} get pods,svc,ingress
+
+  smoke-test-dev:
+    runs-on: ubuntu-latest
+    needs: deploy-dev
+    steps:
+      - name: Wait for service to be ready
+        run: sleep 60
+
+      - name: Run smoke tests
+        run: |
+          curl -f https://dev.demo-app.com/health
+          curl -f https://dev.demo-app.com/api/status
+
+  deploy-staging:
+    runs-on: ubuntu-latest
+    needs: [build-image, validate-manifests, security-scan-k8s]
+    if: github.ref == 'refs/heads/main'
+    environment:
+      name: staging
+      url: https://staging.demo-app.com
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v3
+        with:
+          version: '3.12.0'
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'v1.28.0'
+
+      - name: Configure kubectl for staging
+        run: |
+          echo "${{ secrets.KUBECONFIG_STAGING }}" | base64 -d > kubeconfig
+          export KUBECONFIG=kubeconfig
+
+      - name: Deploy with Helm to staging
+        run: |
+          export KUBECONFIG=kubeconfig
+          helm upgrade --install demo-app ./helm/demo-app \
+            --namespace ${{ env.KUBE_NAMESPACE_STAGING }} \
+            --create-namespace \
+            --values ./helm/demo-app/values-staging.yaml \
+            --set image.repository=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }} \
+            --set image.tag=${{ github.sha }} \
+            --set replicaCount=2 \
+            --wait --timeout=300s
+
+      - name: Verify deployment
+        run: |
+          export KUBECONFIG=kubeconfig
+          kubectl -n ${{ env.KUBE_NAMESPACE_STAGING }} get pods,svc,ingress,hpa
+
+  load-test-staging:
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup K6
+        run: |
+          curl -L https://github.com/grafana/k6/releases/latest/download/k6-linux-amd64.tar.gz | tar xz
+          sudo mv k6-*/k6 /usr/local/bin
+
+      - name: Run load tests
+        run: |
+          k6 run --out json=load-test-results.json tests/load-test.js
+        env:
+          BASE_URL: https://staging.demo-app.com
+
+      - name: Upload load test results
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-test-results
+          path: load-test-results.json
+          retention-days: 7
+
+  security-test-staging:
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    steps:
+      - name: Run OWASP ZAP security scan
+        uses: zaproxy/action-baseline@v0.10.0
+        with:
+          target: 'https://staging.demo-app.com'
+          rules_file_name: '.zap/rules.tsv'
+          cmd_options: '-a'
+
+  deploy-production:
+    runs-on: ubuntu-latest
+    needs: [deploy-staging, load-test-staging, security-test-staging]
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment:
+      name: production
+      url: https://demo-app.com
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v3
+        with:
+          version: '3.12.0'
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'v1.28.0'
+
+      - name: Configure kubectl for production
+        run: |
+          echo "${{ secrets.KUBECONFIG_PRODUCTION }}" | base64 -d > kubeconfig
+          export KUBECONFIG=kubeconfig
+
+      - name: Deploy with Helm to production
+        run: |
+          export KUBECONFIG=kubeconfig
+          helm upgrade --install demo-app ./helm/demo-app \
+            --namespace ${{ env.KUBE_NAMESPACE_PROD }} \
+            --create-namespace \
+            --values ./helm/demo-app/values-prod.yaml \
+            --set image.repository=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }} \
+            --set image.tag=${{ github.sha }} \
+            --set replicaCount=5 \
+            --set resources.requests.memory=512Mi \
+            --set resources.requests.cpu=250m \
+            --set resources.limits.memory=1Gi \
+            --set resources.limits.cpu=500m \
+            --set autoscaling.enabled=true \
+            --set autoscaling.minReplicas=5 \
+            --set autoscaling.maxReplicas=20 \
+            --wait --timeout=600s
+
+      - name: Verify production deployment
+        run: |
+          export KUBECONFIG=kubeconfig
+          kubectl -n ${{ env.KUBE_NAMESPACE_PROD }} rollout status deployment/demo-app
+          kubectl -n ${{ env.KUBE_NAMESPACE_PROD }} get pods,svc,ingress,hpa
+
+  canary-deployment:
+    runs-on: ubuntu-latest
+    needs: deploy-production
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment:
+      name: production-canary
+      url: https://demo-app.com
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v3
+        with:
+          version: '3.12.0'
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'v1.28.0'
+
+      - name: Configure kubectl
+        run: |
+          echo "${{ secrets.KUBECONFIG_PRODUCTION }}" | base64 -d > kubeconfig
+          export KUBECONFIG=kubeconfig
+
+      - name: Deploy canary
+        run: |
+          export KUBECONFIG=kubeconfig
+          helm upgrade --install demo-app-canary ./helm/demo-app \
+            --namespace ${{ env.KUBE_NAMESPACE_PROD }} \
+            --values ./helm/demo-app/values-prod.yaml \
+            --set nameOverride=demo-app-canary \
+            --set image.repository=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }} \
+            --set image.tag=${{ github.sha }} \
+            --set replicaCount=1 \
+            --set service.name=demo-app-canary \
+            --wait --timeout=300s
+
+      - name: Configure traffic splitting
+        run: |
+          export KUBECONFIG=kubeconfig
+          cat <<EOF | kubectl apply -f -
+          apiVersion: networking.istio.io/v1beta1
+          kind: VirtualService
+          metadata:
+            name: demo-app-canary
+            namespace: ${{ env.KUBE_NAMESPACE_PROD }}
+          spec:
+            hosts:
+            - demo-app.com
+            http:
+            - match:
+              - headers:
+                  canary:
+                    exact: "true"
+              route:
+              - destination:
+                  host: demo-app-canary
+            - route:
+              - destination:
+                  host: demo-app
+                weight: 90
+              - destination:
+                  host: demo-app-canary
+                weight: 10
+          EOF
+
+  promote-canary:
+    runs-on: ubuntu-latest
+    needs: canary-deployment
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment:
+      name: production
+      url: https://demo-app.com
+    steps:
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'v1.28.0'
+
+      - name: Configure kubectl
+        run: |
+          echo "${{ secrets.KUBECONFIG_PRODUCTION }}" | base64 -d > kubeconfig
+          export KUBECONFIG=kubeconfig
+
+      - name: Promote canary to production
+        run: |
+          export KUBECONFIG=kubeconfig
+          kubectl -n ${{ env.KUBE_NAMESPACE_PROD }} patch deployment demo-app \
+            --type='merge' \
+            -p='{"spec":{"template":{"spec":{"containers":[{"name":"demo-app","image":"${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}"}]}}}}'
+          
+          kubectl -n ${{ env.KUBE_NAMESPACE_PROD }} rollout status deployment/demo-app
+          
+          kubectl -n ${{ env.KUBE_NAMESPACE_PROD }} delete deployment demo-app-canary
+          kubectl -n ${{ env.KUBE_NAMESPACE_PROD }} delete service demo-app-canary
+          kubectl -n ${{ env.KUBE_NAMESPACE_PROD }} delete virtualservice demo-app-canary
+
+  rollback:
+    runs-on: ubuntu-latest
+    if: failure() && startsWith(github.ref, 'refs/tags/v')
+    environment:
+      name: production
+      url: https://demo-app.com
+    steps:
+      - name: Setup Helm
+        uses: azure/setup-helm@v3
+        with:
+          version: '3.12.0'
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'v1.28.0'
+
+      - name: Configure kubectl
+        run: |
+          echo "${{ secrets.KUBECONFIG_PRODUCTION }}" | base64 -d > kubeconfig
+          export KUBECONFIG=kubeconfig
+
+      - name: Rollback deployment
+        run: |
+          export KUBECONFIG=kubeconfig
+          helm rollback demo-app --namespace ${{ env.KUBE_NAMESPACE_PROD }}
+          kubectl -n ${{ env.KUBE_NAMESPACE_PROD }} rollout status deployment/demo-app
+
+  health-check:
+    runs-on: ubuntu-latest
+    needs: [deploy-production, promote-canary]
+    if: always() && startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Health check production
+        run: |
+          for i in {1..10}; do
+            curl -f https://demo-app.com/health
+            sleep 30
+          done
+
+  notify:
+    runs-on: ubuntu-latest
+    needs: [deploy-dev, deploy-staging, deploy-production, health-check]
+    if: always()
+    steps:
+      - name: Notify Slack
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          channel: '#deployments'
+          text: |
+            Kubernetes deployment completed
+            Image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+            Environment: ${{ github.ref == 'refs/heads/develop' && 'development' || github.ref == 'refs/heads/main' && 'staging' || 'production' }}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK }}

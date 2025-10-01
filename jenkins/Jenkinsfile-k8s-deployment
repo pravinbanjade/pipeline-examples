@@ -1,0 +1,296 @@
+pipeline {
+    agent {
+        kubernetes {
+            yaml '''
+                apiVersion: v1
+                kind: Pod
+                spec:
+                  containers:
+                  - name: kubectl
+                    image: bitnami/kubectl:latest
+                    command:
+                    - sleep
+                    args:
+                    - 99d
+                  - name: helm
+                    image: alpine/helm:latest
+                    command:
+                    - sleep
+                    args:
+                    - 99d
+                  - name: docker
+                    image: docker:27.0-dind
+                    securityContext:
+                      privileged: true
+                    volumeMounts:
+                    - name: docker-sock
+                      mountPath: /var/run/docker.sock
+                  volumes:
+                  - name: docker-sock
+                    hostPath:
+                      path: /var/run/docker.sock
+            '''
+        }
+    }
+    
+    environment {
+        APP_NAME = 'demo-app'
+        NAMESPACE_DEV = 'demo-dev'
+        NAMESPACE_STAGING = 'demo-staging'
+        NAMESPACE_PROD = 'demo-prod'
+        DOCKER_REGISTRY = 'ghcr.io/myorg'
+        IMAGE_TAG = "${env.GIT_COMMIT.take(8)}"
+        HELM_CHART_VERSION = '1.0.0'
+        KUBECONFIG_DEV = credentials('kubeconfig-dev')
+        KUBECONFIG_STAGING = credentials('kubeconfig-staging')
+        KUBECONFIG_PROD = credentials('kubeconfig-prod')
+    }
+    
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+        
+        stage('Build & Push Image') {
+            steps {
+                container('docker') {
+                    withCredentials([usernamePassword(credentialsId: 'ghcr-creds', usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASS')]) {
+                        sh '''
+                            echo "${DOCKER_PASS}" | docker login ghcr.io -u "${DOCKER_USER}" --password-stdin
+                            docker build -t ${DOCKER_REGISTRY}/${APP_NAME}:${IMAGE_TAG} .
+                            docker push ${DOCKER_REGISTRY}/${APP_NAME}:${IMAGE_TAG}
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('Validate Kubernetes Manifests') {
+            steps {
+                container('kubectl') {
+                    sh '''
+                        kubectl --dry-run=client apply -f k8s/
+                        kubeval k8s/*.yaml
+                        kustomize build k8s/overlays/dev | kubectl --dry-run=client apply -f -
+                    '''
+                }
+            }
+        }
+        
+        stage('Deploy to Development') {
+            steps {
+                container('kubectl') {
+                    withCredentials([file(credentialsId: 'kubeconfig-dev', variable: 'KUBECONFIG')]) {
+                        sh '''
+                            kubectl config current-context
+                            kubectl create namespace ${NAMESPACE_DEV} --dry-run=client -o yaml | kubectl apply -f -
+                            
+                            cd k8s/overlays/dev
+                            kustomize edit set image app=${DOCKER_REGISTRY}/${APP_NAME}:${IMAGE_TAG}
+                            kustomize build . | kubectl apply -f -
+                            
+                            kubectl -n ${NAMESPACE_DEV} rollout status deployment/${APP_NAME}
+                            kubectl -n ${NAMESPACE_DEV} get pods,svc,ingress
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('Integration Tests on Dev') {
+            steps {
+                container('kubectl') {
+                    withCredentials([file(credentialsId: 'kubeconfig-dev', variable: 'KUBECONFIG')]) {
+                        sh '''
+                            DEV_URL=$(kubectl -n ${NAMESPACE_DEV} get ingress ${APP_NAME} -o jsonpath='{.spec.rules[0].host}')
+                            
+                            kubectl run test-pod --rm -i --restart=Never \
+                                --image=curlimages/curl:latest \
+                                -- curl -f http://${DEV_URL}/health
+                            
+                            kubectl run load-test --rm -i --restart=Never \
+                                --image=williamyeh/wrk:latest \
+                                -- wrk -t4 -c100 -d30s http://${DEV_URL}/
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('Deploy to Staging') {
+            when {
+                anyOf {
+                    branch 'develop'
+                    branch 'main'
+                }
+            }
+            steps {
+                container('helm') {
+                    withCredentials([file(credentialsId: 'kubeconfig-staging', variable: 'KUBECONFIG')]) {
+                        sh '''
+                            helm upgrade --install ${APP_NAME} ./helm/${APP_NAME} \
+                                --namespace ${NAMESPACE_STAGING} \
+                                --create-namespace \
+                                --set image.repository=${DOCKER_REGISTRY}/${APP_NAME} \
+                                --set image.tag=${IMAGE_TAG} \
+                                --set environment=staging \
+                                --set replicaCount=2 \
+                                --set resources.requests.memory=256Mi \
+                                --set resources.requests.cpu=100m \
+                                --set resources.limits.memory=512Mi \
+                                --set resources.limits.cpu=500m \
+                                --wait --timeout=300s
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('Smoke Tests on Staging') {
+            when {
+                anyOf {
+                    branch 'develop'
+                    branch 'main'
+                }
+            }
+            steps {
+                container('kubectl') {
+                    withCredentials([file(credentialsId: 'kubeconfig-staging', variable: 'KUBECONFIG')]) {
+                        sh '''
+                            kubectl -n ${NAMESPACE_STAGING} wait --for=condition=ready pod -l app=${APP_NAME} --timeout=300s
+                            
+                            STAGING_URL=$(kubectl -n ${NAMESPACE_STAGING} get ingress ${APP_NAME} -o jsonpath='{.spec.rules[0].host}')
+                            
+                            kubectl run smoke-test --rm -i --restart=Never \
+                                --image=postman/newman:latest \
+                                -- newman run /workspace/tests/smoke-tests.json \
+                                --env-var baseUrl=http://${STAGING_URL}
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('Security Scan Deployment') {
+            steps {
+                container('kubectl') {
+                    withCredentials([file(credentialsId: 'kubeconfig-staging', variable: 'KUBECONFIG')]) {
+                        sh '''
+                            kubectl run security-scan --rm -i --restart=Never \
+                                --image=aquasec/kube-bench:latest \
+                                -- kube-bench run --targets node,policies,managedservices
+                            
+                            kubectl run pod-security-scan --rm -i --restart=Never \
+                                --image=aquasec/kube-hunter:latest \
+                                -- kube-hunter --pod
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('Production Deployment Approval') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    def deployInput = input(
+                        id: 'Deploy',
+                        message: 'Deploy to production?',
+                        parameters: [
+                            choice(choices: ['Deploy', 'Abort'], description: 'Choose action', name: 'action'),
+                            string(defaultValue: '3', description: 'Number of replicas', name: 'replicas')
+                        ]
+                    )
+                    
+                    if (deployInput.action != 'Deploy') {
+                        error('Deployment aborted by user')
+                    }
+                    
+                    env.PROD_REPLICAS = deployInput.replicas
+                }
+            }
+        }
+        
+        stage('Deploy to Production') {
+            when {
+                branch 'main'
+            }
+            steps {
+                container('helm') {
+                    withCredentials([file(credentialsId: 'kubeconfig-prod', variable: 'KUBECONFIG')]) {
+                        sh '''
+                            helm upgrade --install ${APP_NAME} ./helm/${APP_NAME} \
+                                --namespace ${NAMESPACE_PROD} \
+                                --create-namespace \
+                                --set image.repository=${DOCKER_REGISTRY}/${APP_NAME} \
+                                --set image.tag=${IMAGE_TAG} \
+                                --set environment=production \
+                                --set replicaCount=${PROD_REPLICAS} \
+                                --set resources.requests.memory=512Mi \
+                                --set resources.requests.cpu=200m \
+                                --set resources.limits.memory=1Gi \
+                                --set resources.limits.cpu=1000m \
+                                --set autoscaling.enabled=true \
+                                --set autoscaling.minReplicas=${PROD_REPLICAS} \
+                                --set autoscaling.maxReplicas=10 \
+                                --wait --timeout=600s
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('Production Health Check') {
+            when {
+                branch 'main'
+            }
+            steps {
+                container('kubectl') {
+                    withCredentials([file(credentialsId: 'kubeconfig-prod', variable: 'KUBECONFIG')]) {
+                        sh '''
+                            kubectl -n ${NAMESPACE_PROD} rollout status deployment/${APP_NAME}
+                            
+                            PROD_URL=$(kubectl -n ${NAMESPACE_PROD} get ingress ${APP_NAME} -o jsonpath='{.spec.rules[0].host}')
+                            
+                            for i in {1..5}; do
+                                kubectl run health-check-$i --rm -i --restart=Never \
+                                    --image=curlimages/curl:latest \
+                                    -- curl -f http://${PROD_URL}/health
+                                sleep 10
+                            done
+                        '''
+                    }
+                }
+            }
+        }
+    }
+    
+    post {
+        always {
+            container('kubectl') {
+                sh '''
+                    kubectl delete pod --field-selector=status.phase==Succeeded -A
+                    kubectl delete pod --field-selector=status.phase==Failed -A
+                '''
+            }
+        }
+        success {
+            slackSend(
+                channel: '#deployments',
+                color: 'good',
+                message: "Kubernetes deployment successful: ${APP_NAME}:${IMAGE_TAG} deployed to ${env.BRANCH_NAME == 'main' ? 'production' : 'staging'}"
+            )
+        }
+        failure {
+            slackSend(
+                channel: '#deployments',
+                color: 'danger',
+                message: "Kubernetes deployment failed: ${env.BUILD_URL}"
+            )
+        }
+    }
+}

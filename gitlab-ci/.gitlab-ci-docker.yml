@@ -1,0 +1,315 @@
+stages:
+  - build
+  - test
+  - security
+  - push
+  - deploy
+
+variables:
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+  REGISTRY: $CI_REGISTRY
+  IMAGE_NAME: $CI_PROJECT_PATH
+  IMAGE_TAG: $CI_COMMIT_SHA
+  BUILDX_VERSION: "v0.12.0"
+
+services:
+  - docker:27.0-dind
+
+before_script:
+  - docker info
+  - echo $CI_REGISTRY_PASSWORD | docker login -u $CI_REGISTRY_USER --password-stdin $CI_REGISTRY
+
+build-image:
+  stage: build
+  image: docker:27.0
+  script:
+    - docker buildx create --use --name multiarch-builder --driver docker-container
+    - docker buildx inspect --bootstrap
+    - docker buildx build
+      --platform linux/amd64,linux/arm64
+      --target development
+      --tag $REGISTRY/$IMAGE_NAME:dev-$IMAGE_TAG
+      --cache-from=type=registry,ref=$REGISTRY/$IMAGE_NAME:cache
+      --cache-to=type=registry,ref=$REGISTRY/$IMAGE_NAME:cache,mode=max
+      --push
+      .
+  only:
+    - branches
+    - tags
+
+build-production-image:
+  stage: build
+  image: docker:27.0
+  script:
+    - docker buildx create --use --name prod-builder --driver docker-container
+    - docker buildx build
+      --platform linux/amd64,linux/arm64
+      --target production
+      --tag $REGISTRY/$IMAGE_NAME:$IMAGE_TAG
+      --tag $REGISTRY/$IMAGE_NAME:latest
+      --cache-from=type=registry,ref=$REGISTRY/$IMAGE_NAME:cache
+      --cache-to=type=registry,ref=$REGISTRY/$IMAGE_NAME:cache,mode=max
+      --push
+      .
+  only:
+    - main
+    - tags
+
+test-image:
+  stage: test
+  image: docker:27.0
+  script:
+    - docker pull $REGISTRY/$IMAGE_NAME:dev-$IMAGE_TAG
+    - docker run --rm $REGISTRY/$IMAGE_NAME:dev-$IMAGE_TAG npm test
+    - docker run --rm $REGISTRY/$IMAGE_NAME:dev-$IMAGE_TAG npm run lint
+  dependencies:
+    - build-image
+  only:
+    - branches
+    - tags
+
+integration-test:
+  stage: test
+  image: docker:27.0
+  services:
+    - postgres:15-alpine
+    - redis:7-alpine
+  variables:
+    POSTGRES_DB: testdb
+    POSTGRES_USER: testuser
+    POSTGRES_PASSWORD: testpass
+    DATABASE_URL: "postgresql://testuser:testpass@postgres:5432/testdb"
+    REDIS_URL: "redis://redis:6379"
+  script:
+    - docker pull $REGISTRY/$IMAGE_NAME:dev-$IMAGE_TAG
+    - docker network create test-network
+    - docker run -d --name postgres-test --network test-network
+      -e POSTGRES_DB=$POSTGRES_DB
+      -e POSTGRES_USER=$POSTGRES_USER
+      -e POSTGRES_PASSWORD=$POSTGRES_PASSWORD
+      postgres:15-alpine
+    - docker run -d --name redis-test --network test-network redis:7-alpine
+    - sleep 10
+    - docker run --rm --network test-network
+      -e DATABASE_URL="postgresql://testuser:testpass@postgres-test:5432/testdb"
+      -e REDIS_URL="redis://redis-test:6379"
+      $REGISTRY/$IMAGE_NAME:dev-$IMAGE_TAG npm run test:integration
+  after_script:
+    - docker stop postgres-test redis-test || true
+    - docker rm postgres-test redis-test || true
+    - docker network rm test-network || true
+  dependencies:
+    - build-image
+  only:
+    - merge_requests
+    - main
+    - develop
+
+container-scan:
+  stage: security
+  image: docker:27.0
+  script:
+    - docker pull $REGISTRY/$IMAGE_NAME:$IMAGE_TAG
+    - docker run --rm -v /var/run/docker.sock:/var/run/docker.sock
+      aquasec/trivy:latest image
+      --format json
+      --output trivy-report.json
+      --severity HIGH,CRITICAL
+      $REGISTRY/$IMAGE_NAME:$IMAGE_TAG
+  artifacts:
+    reports:
+      container_scanning: trivy-report.json
+    expire_in: 1 week
+  dependencies:
+    - build-production-image
+  only:
+    - main
+    - tags
+
+hadolint-scan:
+  stage: security
+  image: hadolint/hadolint:latest-alpine
+  script:
+    - hadolint Dockerfile --format json > hadolint-report.json
+  artifacts:
+    reports:
+      codequality: hadolint-report.json
+    expire_in: 1 week
+  allow_failure: true
+  only:
+    - merge_requests
+    - main
+
+dockle-scan:
+  stage: security
+  image: docker:27.0
+  script:
+    - wget -O dockle.tar.gz https://github.com/goodwithtech/dockle/releases/latest/download/dockle_Linux-64bit.tar.gz
+    - tar zxvf dockle.tar.gz
+    - ./dockle --format json --output dockle-report.json $REGISTRY/$IMAGE_NAME:$IMAGE_TAG
+  artifacts:
+    reports:
+      container_scanning: dockle-report.json
+    expire_in: 1 week
+  dependencies:
+    - build-production-image
+  only:
+    - main
+    - tags
+
+push-to-external-registry:
+  stage: push
+  image: docker:27.0
+  script:
+    - echo $DOCKERHUB_PASSWORD | docker login -u $DOCKERHUB_USERNAME --password-stdin
+    - docker pull $REGISTRY/$IMAGE_NAME:$IMAGE_TAG
+    - docker tag $REGISTRY/$IMAGE_NAME:$IMAGE_TAG $DOCKERHUB_USERNAME/demo-app:$IMAGE_TAG
+    - docker tag $REGISTRY/$IMAGE_NAME:$IMAGE_TAG $DOCKERHUB_USERNAME/demo-app:latest
+    - docker push $DOCKERHUB_USERNAME/demo-app:$IMAGE_TAG
+    - docker push $DOCKERHUB_USERNAME/demo-app:latest
+  dependencies:
+    - build-production-image
+  only:
+    - main
+    - tags
+
+sign-image:
+  stage: push
+  image: gcr.io/projectsigstore/cosign:latest
+  script:
+    - echo $COSIGN_PRIVATE_KEY | base64 -d > cosign.key
+    - cosign sign --key cosign.key $REGISTRY/$IMAGE_NAME:$IMAGE_TAG
+    - cosign sign --key cosign.key $DOCKERHUB_USERNAME/demo-app:$IMAGE_TAG
+  dependencies:
+    - push-to-external-registry
+  only:
+    - main
+    - tags
+
+deploy-dev:
+  stage: deploy
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache curl docker-compose
+  script:
+    - echo $CI_REGISTRY_PASSWORD | docker login -u $CI_REGISTRY_USER --password-stdin $CI_REGISTRY
+    - export IMAGE_TAG=$CI_COMMIT_SHA
+    - docker-compose -f docker-compose.dev.yml pull
+    - docker-compose -f docker-compose.dev.yml up -d
+    - sleep 30
+    - curl -f http://localhost:3000/health
+  environment:
+    name: development
+    url: https://dev.demo-app.com
+  dependencies:
+    - build-image
+  only:
+    - develop
+
+deploy-staging:
+  stage: deploy
+  image: bitnami/kubectl:latest
+  before_script:
+    - echo $KUBECONFIG_STAGING | base64 -d > kubeconfig
+    - export KUBECONFIG=kubeconfig
+  script:
+    - kubectl create namespace demo-staging --dry-run=client -o yaml | kubectl apply -f -
+    - kubectl create secret docker-registry regcred
+      --namespace=demo-staging
+      --docker-server=$CI_REGISTRY
+      --docker-username=$CI_REGISTRY_USER
+      --docker-password=$CI_REGISTRY_PASSWORD
+      --dry-run=client -o yaml | kubectl apply -f -
+    - sed -i "s|IMAGE_TAG|$IMAGE_TAG|g" k8s/staging/deployment.yaml
+    - sed -i "s|REGISTRY_URL|$REGISTRY/$IMAGE_NAME|g" k8s/staging/deployment.yaml
+    - kubectl apply -f k8s/staging/
+    - kubectl -n demo-staging rollout status deployment/demo-app
+    - kubectl -n demo-staging get pods,svc,ingress
+  environment:
+    name: staging
+    url: https://staging.demo-app.com
+  dependencies:
+    - build-production-image
+  when: manual
+  only:
+    - main
+
+deploy-production:
+  stage: deploy
+  image: alpine/helm:latest
+  before_script:
+    - echo $KUBECONFIG_PRODUCTION | base64 -d > kubeconfig
+    - export KUBECONFIG=kubeconfig
+  script:
+    - helm upgrade --install demo-app ./helm/demo-app
+      --namespace demo-prod
+      --create-namespace
+      --set image.repository=$REGISTRY/$IMAGE_NAME
+      --set image.tag=$IMAGE_TAG
+      --set replicaCount=3
+      --set resources.requests.memory=512Mi
+      --set resources.requests.cpu=250m
+      --set resources.limits.memory=1Gi
+      --set resources.limits.cpu=500m
+      --set autoscaling.enabled=true
+      --set autoscaling.minReplicas=3
+      --set autoscaling.maxReplicas=10
+      --wait --timeout=600s
+    - kubectl -n demo-prod rollout status deployment/demo-app
+  environment:
+    name: production
+    url: https://demo-app.com
+  dependencies:
+    - build-production-image
+  when: manual
+  only:
+    - main
+    - /^v\d+\.\d+\.\d+$/
+
+rollback-production:
+  stage: deploy
+  image: alpine/helm:latest
+  before_script:
+    - echo $KUBECONFIG_PRODUCTION | base64 -d > kubeconfig
+    - export KUBECONFIG=kubeconfig
+  script:
+    - helm rollback demo-app --namespace demo-prod
+    - kubectl -n demo-prod rollout status deployment/demo-app
+  environment:
+    name: production
+    url: https://demo-app.com
+  when: manual
+  only:
+    - main
+
+cleanup-images:
+  stage: .post
+  image: docker:27.0
+  script:
+    - docker system prune -af
+    - docker volume prune -f
+  when: always
+  only:
+    - schedules
+
+notify-deployment:
+  stage: .post
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache curl
+  script:
+    - |
+      if [ "$CI_JOB_STATUS" = "success" ]; then
+        MESSAGE="Deployment successful: $CI_PROJECT_NAME:$IMAGE_TAG to $CI_ENVIRONMENT_NAME"
+        COLOR="good"
+      else
+        MESSAGE="Deployment failed: $CI_PROJECT_NAME - $CI_PIPELINE_URL"
+        COLOR="danger"
+      fi
+      curl -X POST "$SLACK_WEBHOOK_URL" \
+        -H "Content-Type: application/json" \
+        -d "{\"text\":\"$MESSAGE\",\"color\":\"$COLOR\"}"
+  when: always
+  only:
+    - main

@@ -1,0 +1,544 @@
+stages:
+  - build
+  - test
+  - security
+  - deploy-dev
+  - deploy-staging
+  - deploy-prod
+  - monitoring
+
+variables:
+  AWS_DEFAULT_REGION: us-west-2
+  ECR_REGISTRY: $AWS_ACCOUNT_ID.dkr.ecr.us-west-2.amazonaws.com
+  ECR_REPOSITORY: demo-app
+  ECS_CLUSTER_DEV: demo-cluster-dev
+  ECS_CLUSTER_STAGING: demo-cluster-staging
+  ECS_CLUSTER_PROD: demo-cluster-prod
+  ECS_SERVICE_DEV: demo-service-dev
+  ECS_SERVICE_STAGING: demo-service-staging
+  ECS_SERVICE_PROD: demo-service-prod
+  TASK_DEFINITION_FAMILY: demo-app-task
+  IMAGE_TAG: $CI_COMMIT_SHA
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+
+services:
+  - docker:27.0-dind
+
+.aws_cli_setup: &aws_cli_setup
+  - apk add --no-cache python3 py3-pip curl jq
+  - pip3 install awscli
+  - aws --version
+
+.ecr_login: &ecr_login
+  - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $ECR_REGISTRY
+
+build-image:
+  stage: build
+  image: docker:27.0
+  before_script:
+    - *aws_cli_setup
+    - *ecr_login
+  script:
+    - docker build --target test -t $ECR_REPOSITORY:test-$IMAGE_TAG .
+    - docker build --target production -t $ECR_REPOSITORY:$IMAGE_TAG .
+    - docker tag $ECR_REPOSITORY:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+    - docker tag $ECR_REPOSITORY:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPOSITORY:latest
+    - docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+    - docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+  only:
+    - branches
+    - tags
+
+unit-tests:
+  stage: test
+  image: docker:27.0
+  before_script:
+    - *aws_cli_setup
+    - *ecr_login
+  script:
+    - docker run --rm $ECR_REPOSITORY:test-$IMAGE_TAG npm test -- --coverage
+    - docker run --rm $ECR_REPOSITORY:test-$IMAGE_TAG npm run lint
+  coverage: '/Lines\s*:\s*(\d+\.\d+)%/'
+  dependencies:
+    - build-image
+
+integration-tests:
+  stage: test
+  image: docker:27.0
+  services:
+    - postgres:15-alpine
+    - redis:7-alpine
+  variables:
+    POSTGRES_DB: testdb
+    POSTGRES_USER: testuser
+    POSTGRES_PASSWORD: testpass
+    DATABASE_URL: "postgresql://testuser:testpass@postgres:5432/testdb"
+    REDIS_URL: "redis://redis:6379"
+  before_script:
+    - *aws_cli_setup
+    - *ecr_login
+  script:
+    - docker run --rm --network host
+      -e DATABASE_URL=$DATABASE_URL
+      -e REDIS_URL=$REDIS_URL
+      $ECR_REPOSITORY:test-$IMAGE_TAG npm run test:integration
+  dependencies:
+    - build-image
+  only:
+    - merge_requests
+    - main
+    - develop
+
+security-scan:
+  stage: security
+  image: docker:27.0
+  before_script:
+    - *aws_cli_setup
+    - *ecr_login
+  script:
+    - docker pull $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+    - docker run --rm -v /var/run/docker.sock:/var/run/docker.sock
+      aquasec/trivy:latest image
+      --format json
+      --output trivy-report.json
+      --severity HIGH,CRITICAL
+      $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+    - aws ecr describe-image-scan-findings
+      --repository-name $ECR_REPOSITORY
+      --image-id imageTag=$IMAGE_TAG
+      --output json > ecr-scan-results.json || true
+  artifacts:
+    reports:
+      container_scanning: trivy-report.json
+    paths:
+      - ecr-scan-results.json
+    expire_in: 1 week
+  dependencies:
+    - build-image
+
+ecs-security-scan:
+  stage: security
+  image: alpine:latest
+  before_script:
+    - *aws_cli_setup
+  script:
+    - aws ecs describe-task-definition --task-definition $TASK_DEFINITION_FAMILY --output json > task-definition.json
+    - aws inspector2 list-findings --filter-criteria '{"ecrImageHash":[{"comparison":"EQUALS","value":"'$(docker inspect $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG --format='{{.Id}}')'"}]}' --output json > inspector-findings.json || true
+  artifacts:
+    paths:
+      - task-definition.json
+      - inspector-findings.json
+    expire_in: 1 week
+  dependencies:
+    - build-image
+  allow_failure: true
+
+update-task-definition:
+  stage: deploy-dev
+  image: alpine:latest
+  before_script:
+    - *aws_cli_setup
+  script:
+    - |
+      TASK_DEFINITION=$(aws ecs describe-task-definition \
+        --task-definition $TASK_DEFINITION_FAMILY \
+        --query 'taskDefinition')
+      
+      NEW_TASK_DEFINITION=$(echo $TASK_DEFINITION | jq --arg IMAGE "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" \
+        '.containerDefinitions[0].image = $IMAGE | 
+         del(.taskDefinitionArn) | 
+         del(.revision) | 
+         del(.status) | 
+         del(.requiresAttributes) | 
+         del(.placementConstraints) | 
+         del(.compatibilities) | 
+         del(.registeredAt) | 
+         del(.registeredBy)')
+      
+      echo $NEW_TASK_DEFINITION > new-task-definition.json
+      
+      NEW_TASK_DEF_ARN=$(aws ecs register-task-definition \
+        --cli-input-json file://new-task-definition.json \
+        --query 'taskDefinition.taskDefinitionArn' \
+        --output text)
+      
+      echo "NEW_TASK_DEF_ARN=$NEW_TASK_DEF_ARN" > task-def.env
+  artifacts:
+    reports:
+      dotenv: task-def.env
+    paths:
+      - new-task-definition.json
+    expire_in: 1 hour
+  dependencies:
+    - build-image
+
+deploy-dev:
+  stage: deploy-dev
+  image: alpine:latest
+  before_script:
+    - *aws_cli_setup
+  script:
+    - |
+      aws ecs update-service \
+        --cluster $ECS_CLUSTER_DEV \
+        --service $ECS_SERVICE_DEV \
+        --task-definition $TASK_DEFINITION_FAMILY \
+        --desired-count 1 \
+        --force-new-deployment
+      
+      aws ecs wait services-stable \
+        --cluster $ECS_CLUSTER_DEV \
+        --services $ECS_SERVICE_DEV
+      
+      TASK_ARN=$(aws ecs list-tasks \
+        --cluster $ECS_CLUSTER_DEV \
+        --service-name $ECS_SERVICE_DEV \
+        --query 'taskArns[0]' \
+        --output text)
+      
+      aws ecs describe-tasks \
+        --cluster $ECS_CLUSTER_DEV \
+        --tasks $TASK_ARN
+  environment:
+    name: development
+    url: https://dev.demo-app.com
+  dependencies:
+    - update-task-definition
+  only:
+    - develop
+
+smoke-test-dev:
+  stage: deploy-dev
+  image: curlimages/curl:latest
+  before_script:
+    - apk add --no-cache aws-cli jq
+  script:
+    - |
+      LOAD_BALANCER_DNS=$(aws elbv2 describe-load-balancers \
+        --names demo-app-dev-alb \
+        --query 'LoadBalancers[0].DNSName' \
+        --output text)
+      
+      sleep 60
+      
+      for i in {1..5}; do
+        curl -f http://$LOAD_BALANCER_DNS/health
+        sleep 10
+      done
+  dependencies:
+    - deploy-dev
+  only:
+    - develop
+
+deploy-staging:
+  stage: deploy-staging
+  image: alpine:latest
+  before_script:
+    - *aws_cli_setup
+  script:
+    - |
+      aws ecs update-service \
+        --cluster $ECS_CLUSTER_STAGING \
+        --service $ECS_SERVICE_STAGING \
+        --task-definition $TASK_DEFINITION_FAMILY \
+        --desired-count 2 \
+        --force-new-deployment
+      
+      aws ecs wait services-stable \
+        --cluster $ECS_CLUSTER_STAGING \
+        --services $ECS_SERVICE_STAGING
+      
+      aws ecs describe-services \
+        --cluster $ECS_CLUSTER_STAGING \
+        --services $ECS_SERVICE_STAGING
+  environment:
+    name: staging
+    url: https://staging.demo-app.com
+  dependencies:
+    - update-task-definition
+  when: manual
+  only:
+    - main
+
+load-test-staging:
+  stage: deploy-staging
+  image: williamyeh/wrk:latest
+  before_script:
+    - apk add --no-cache aws-cli
+  script:
+    - |
+      STAGING_LB_DNS=$(aws elbv2 describe-load-balancers \
+        --names demo-app-staging-alb \
+        --query 'LoadBalancers[0].DNSName' \
+        --output text)
+      
+      sleep 120
+      
+      wrk -t4 -c100 -d60s --latency http://$STAGING_LB_DNS/
+  dependencies:
+    - deploy-staging
+  allow_failure: true
+  only:
+    - main
+
+performance-test-staging:
+  stage: deploy-staging
+  image: grafana/k6:latest
+  before_script:
+    - apk add --no-cache aws-cli
+  script:
+    - |
+      STAGING_LB_DNS=$(aws elbv2 describe-load-balancers \
+        --names demo-app-staging-alb \
+        --query 'LoadBalancers[0].DNSName' \
+        --output text)
+      
+      k6 run --env BASE_URL=http://$STAGING_LB_DNS /tests/performance-test.js
+  artifacts:
+    reports:
+      performance: performance-results.json
+    expire_in: 1 week
+  dependencies:
+    - deploy-staging
+  allow_failure: true
+  only:
+    - main
+
+deploy-production:
+  stage: deploy-prod
+  image: alpine:latest
+  before_script:
+    - *aws_cli_setup
+  script:
+    - |
+      CURRENT_DESIRED_COUNT=$(aws ecs describe-services \
+        --cluster $ECS_CLUSTER_PROD \
+        --services $ECS_SERVICE_PROD \
+        --query 'services[0].desiredCount' \
+        --output text)
+      
+      aws ecs update-service \
+        --cluster $ECS_CLUSTER_PROD \
+        --service $ECS_SERVICE_PROD \
+        --task-definition $TASK_DEFINITION_FAMILY \
+        --desired-count ${DESIRED_COUNT:-$CURRENT_DESIRED_COUNT} \
+        --deployment-configuration "maximumPercent=200,minimumHealthyPercent=50" \
+        --force-new-deployment
+      
+      aws ecs wait services-stable \
+        --cluster $ECS_CLUSTER_PROD \
+        --services $ECS_SERVICE_PROD
+      
+      aws ecs describe-services \
+        --cluster $ECS_CLUSTER_PROD \
+        --services $ECS_SERVICE_PROD
+      
+      aws cloudwatch put-metric-data \
+        --namespace "Demo/Deployments" \
+        --metric-data MetricName=DeploymentSuccess,Value=1,Unit=Count
+  environment:
+    name: production
+    url: https://demo-app.com
+  dependencies:
+    - update-task-definition
+  when: manual
+  only:
+    - main
+    - /^v\d+\.\d+\.\d+$/
+
+blue-green-deploy:
+  stage: deploy-prod
+  image: alpine:latest
+  before_script:
+    - *aws_cli_setup
+  script:
+    - |
+      CURRENT_SERVICE=$(aws ecs describe-services \
+        --cluster $ECS_CLUSTER_PROD \
+        --services $ECS_SERVICE_PROD \
+        --query 'services[0].serviceName' \
+        --output text)
+      
+      if [[ $CURRENT_SERVICE == *"blue"* ]]; then
+        NEW_SERVICE="${ECS_SERVICE_PROD}-green"
+        OLD_SERVICE="${ECS_SERVICE_PROD}-blue"
+        TARGET_GROUP="demo-app-green-tg"
+      else
+        NEW_SERVICE="${ECS_SERVICE_PROD}-blue"
+        OLD_SERVICE="${ECS_SERVICE_PROD}-green"
+        TARGET_GROUP="demo-app-blue-tg"
+      fi
+      
+      aws ecs create-service \
+        --cluster $ECS_CLUSTER_PROD \
+        --service-name $NEW_SERVICE \
+        --task-definition $TASK_DEFINITION_FAMILY \
+        --desired-count 3 \
+        --load-balancers targetGroupArn=$(aws elbv2 describe-target-groups --names $TARGET_GROUP --query 'TargetGroups[0].TargetGroupArn' --output text),containerName=demo-app,containerPort=3000 \
+        --role arn:aws:iam::$AWS_ACCOUNT_ID:role/aws-service-role/ecs.amazonaws.com/AWSServiceRoleForECS
+      
+      aws ecs wait services-stable \
+        --cluster $ECS_CLUSTER_PROD \
+        --services $NEW_SERVICE
+      
+      sleep 60
+      
+      PROD_LB_DNS=$(aws elbv2 describe-load-balancers \
+        --names demo-app-prod-alb \
+        --query 'LoadBalancers[0].DNSName' \
+        --output text)
+      
+      curl -f http://$PROD_LB_DNS/health
+      
+      aws elbv2 modify-listener \
+        --listener-arn $(aws elbv2 describe-listeners --load-balancer-arn $(aws elbv2 describe-load-balancers --names demo-app-prod-alb --query 'LoadBalancers[0].LoadBalancerArn' --output text) --query 'Listeners[0].ListenerArn' --output text) \
+        --default-actions Type=forward,TargetGroupArn=$(aws elbv2 describe-target-groups --names $TARGET_GROUP --query 'TargetGroups[0].TargetGroupArn' --output text)
+      
+      sleep 30
+      
+      aws ecs update-service \
+        --cluster $ECS_CLUSTER_PROD \
+        --service $OLD_SERVICE \
+        --desired-count 0
+      
+      aws ecs delete-service \
+        --cluster $ECS_CLUSTER_PROD \
+        --service $OLD_SERVICE \
+        --force
+  environment:
+    name: production-blue-green
+    url: https://demo-app.com
+  dependencies:
+    - update-task-definition
+  when: manual
+  only:
+    - main
+
+rollback-production:
+  stage: deploy-prod
+  image: alpine:latest
+  before_script:
+    - *aws_cli_setup
+  script:
+    - |
+      PREVIOUS_TASK_DEF=$(aws ecs describe-services \
+        --cluster $ECS_CLUSTER_PROD \
+        --services $ECS_SERVICE_PROD \
+        --query 'services[0].deployments[1].taskDefinition' \
+        --output text)
+      
+      if [ "$PREVIOUS_TASK_DEF" != "None" ]; then
+        aws ecs update-service \
+          --cluster $ECS_CLUSTER_PROD \
+          --service $ECS_SERVICE_PROD \
+          --task-definition $PREVIOUS_TASK_DEF \
+          --force-new-deployment
+        
+        aws ecs wait services-stable \
+          --cluster $ECS_CLUSTER_PROD \
+          --services $ECS_SERVICE_PROD
+      fi
+  environment:
+    name: production
+    url: https://demo-app.com
+  when: manual
+  only:
+    - main
+
+health-monitoring:
+  stage: monitoring
+  image: alpine:latest
+  before_script:
+    - *aws_cli_setup
+    - apk add --no-cache curl
+  script:
+    - |
+      PROD_LB_DNS=$(aws elbv2 describe-load-balancers \
+        --names demo-app-prod-alb \
+        --query 'LoadBalancers[0].DNSName' \
+        --output text)
+      
+      for i in {1..10}; do
+        if curl -f http://$PROD_LB_DNS/health; then
+          aws cloudwatch put-metric-data \
+            --namespace "Demo/Health" \
+            --metric-data MetricName=HealthCheckSuccess,Value=1,Unit=Count
+        else
+          aws cloudwatch put-metric-data \
+            --namespace "Demo/Health" \
+            --metric-data MetricName=HealthCheckFailure,Value=1,Unit=Count
+        fi
+        sleep 60
+      done
+  dependencies:
+    - deploy-production
+  only:
+    - main
+
+auto-scaling-config:
+  stage: monitoring
+  image: alpine:latest
+  before_script:
+    - *aws_cli_setup
+  script:
+    - |
+      aws application-autoscaling register-scalable-target \
+        --service-namespace ecs \
+        --scalable-dimension ecs:service:DesiredCount \
+        --resource-id service/$ECS_CLUSTER_PROD/$ECS_SERVICE_PROD \
+        --min-capacity 3 \
+        --max-capacity 20
+      
+      aws application-autoscaling put-scaling-policy \
+        --service-namespace ecs \
+        --scalable-dimension ecs:service:DesiredCount \
+        --resource-id service/$ECS_CLUSTER_PROD/$ECS_SERVICE_PROD \
+        --policy-name demo-app-cpu-scaling \
+        --policy-type TargetTrackingScaling \
+        --target-tracking-scaling-policy-configuration file://scaling-policy.json
+  dependencies:
+    - deploy-production
+  only:
+    - main
+
+cleanup-old-tasks:
+  stage: .post
+  image: alpine:latest
+  before_script:
+    - *aws_cli_setup
+  script:
+    - |
+      OLD_TASK_DEFS=$(aws ecs list-task-definitions \
+        --family-prefix $TASK_DEFINITION_FAMILY \
+        --status INACTIVE \
+        --query 'taskDefinitionArns[:-5]' \
+        --output text)
+      
+      for task_def in $OLD_TASK_DEFS; do
+        aws ecs deregister-task-definition --task-definition $task_def
+      done
+  when: always
+  only:
+    - schedules
+
+notify-deployment:
+  stage: .post
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache curl
+  script:
+    - |
+      if [ "$CI_JOB_STATUS" = "success" ]; then
+        MESSAGE="ECS deployment successful: $ECR_REPOSITORY:$IMAGE_TAG"
+        COLOR="good"
+      else
+        MESSAGE="ECS deployment failed: $CI_PROJECT_NAME - $CI_PIPELINE_URL"
+        COLOR="danger"
+      fi
+      curl -X POST "$SLACK_WEBHOOK_URL" \
+        -H "Content-Type: application/json" \
+        -d "{\"text\":\"$MESSAGE\",\"color\":\"$COLOR\"}"
+  when: always
+  only:
+    - main

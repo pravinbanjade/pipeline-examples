@@ -1,0 +1,426 @@
+pipeline {
+    agent none
+    
+    environment {
+        DOCKER_REGISTRY = 'ghcr.io/myorg'
+        IMAGE_TAG = "${env.GIT_COMMIT.take(8)}"
+        COMPOSE_PROJECT_NAME = "demo-${env.BUILD_NUMBER}"
+    }
+    
+    stages {
+        stage('Checkout') {
+            agent any
+            steps {
+                checkout scm
+                stash includes: '**', name: 'source'
+            }
+        }
+        
+        stage('Build Services') {
+            parallel {
+                stage('Frontend Service') {
+                    agent { docker { image 'node:20-alpine' } }
+                    steps {
+                        unstash 'source'
+                        dir('frontend') {
+                            sh '''
+                                npm ci
+                                npm run lint
+                                npm run test -- --coverage --watchAll=false
+                                npm run build
+                            '''
+                            stash includes: 'dist/**', name: 'frontend-dist'
+                        }
+                    }
+                    post {
+                        always {
+                            publishHTML([
+                                allowMissing: false,
+                                alwaysLinkToLastBuild: true,
+                                keepAll: true,
+                                reportDir: 'frontend/coverage',
+                                reportFiles: 'index.html',
+                                reportName: 'Frontend Coverage'
+                            ])
+                        }
+                    }
+                }
+                
+                stage('API Service') {
+                    agent { docker { image 'node:20-alpine' } }
+                    steps {
+                        unstash 'source'
+                        dir('api') {
+                            sh '''
+                                npm ci
+                                npm run lint
+                                npm run test:unit -- --coverage
+                                npm run build
+                            '''
+                            stash includes: 'dist/**', name: 'api-dist'
+                        }
+                    }
+                    post {
+                        always {
+                            publishHTML([
+                                allowMissing: false,
+                                alwaysLinkToLastBuild: true,
+                                keepAll: true,
+                                reportDir: 'api/coverage',
+                                reportFiles: 'index.html',
+                                reportName: 'API Coverage'
+                            ])
+                        }
+                    }
+                }
+                
+                stage('Worker Service') {
+                    agent { docker { image 'python:3.11-alpine' } }
+                    steps {
+                        unstash 'source'
+                        dir('worker') {
+                            sh '''
+                                pip install -r requirements.txt
+                                pip install pytest pytest-cov flake8
+                                flake8 .
+                                pytest --cov=. --cov-report=html --cov-report=xml
+                            '''
+                            stash includes: 'htmlcov/**', name: 'worker-coverage'
+                        }
+                    }
+                    post {
+                        always {
+                            publishHTML([
+                                allowMissing: false,
+                                alwaysLinkToLastBuild: true,
+                                keepAll: true,
+                                reportDir: 'worker/htmlcov',
+                                reportFiles: 'index.html',
+                                reportName: 'Worker Coverage'
+                            ])
+                        }
+                    }
+                }
+                
+                stage('Gateway Service') {
+                    agent { docker { image 'golang:1.21-alpine' } }
+                    steps {
+                        unstash 'source'
+                        dir('gateway') {
+                            sh '''
+                                go mod download
+                                go vet ./...
+                                go test -v -race -coverprofile=coverage.out ./...
+                                go tool cover -html=coverage.out -o coverage.html
+                                go build -o gateway ./cmd/gateway
+                            '''
+                            stash includes: 'gateway', name: 'gateway-binary'
+                        }
+                    }
+                    post {
+                        always {
+                            publishHTML([
+                                allowMissing: false,
+                                alwaysLinkToLastBuild: true,
+                                keepAll: true,
+                                reportDir: 'gateway',
+                                reportFiles: 'coverage.html',
+                                reportName: 'Gateway Coverage'
+                            ])
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Build Docker Images') {
+            agent {
+                docker {
+                    image 'docker:27.0-dind'
+                    args '-v /var/run/docker.sock:/var/run/docker.sock'
+                }
+            }
+            steps {
+                unstash 'source'
+                unstash 'frontend-dist'
+                unstash 'api-dist'
+                unstash 'gateway-binary'
+                
+                withCredentials([usernamePassword(credentialsId: 'ghcr-creds', usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASS')]) {
+                    sh '''
+                        echo "${DOCKER_PASS}" | docker login ghcr.io -u "${DOCKER_USER}" --password-stdin
+                        
+                        docker build -t ${DOCKER_REGISTRY}/frontend:${IMAGE_TAG} ./frontend
+                        docker build -t ${DOCKER_REGISTRY}/api:${IMAGE_TAG} ./api
+                        docker build -t ${DOCKER_REGISTRY}/worker:${IMAGE_TAG} ./worker
+                        docker build -t ${DOCKER_REGISTRY}/gateway:${IMAGE_TAG} ./gateway
+                        
+                        docker push ${DOCKER_REGISTRY}/frontend:${IMAGE_TAG}
+                        docker push ${DOCKER_REGISTRY}/api:${IMAGE_TAG}
+                        docker push ${DOCKER_REGISTRY}/worker:${IMAGE_TAG}
+                        docker push ${DOCKER_REGISTRY}/gateway:${IMAGE_TAG}
+                    '''
+                }
+            }
+        }
+        
+        stage('Integration Tests') {
+            agent {
+                docker {
+                    image 'docker:27.0-dind'
+                    args '-v /var/run/docker.sock:/var/run/docker.sock'
+                }
+            }
+            steps {
+                unstash 'source'
+                sh '''
+                    apk add --no-cache docker-compose curl
+                    
+                    export FRONTEND_IMAGE=${DOCKER_REGISTRY}/frontend:${IMAGE_TAG}
+                    export API_IMAGE=${DOCKER_REGISTRY}/api:${IMAGE_TAG}
+                    export WORKER_IMAGE=${DOCKER_REGISTRY}/worker:${IMAGE_TAG}
+                    export GATEWAY_IMAGE=${DOCKER_REGISTRY}/gateway:${IMAGE_TAG}
+                    
+                    docker-compose -f docker-compose.test.yml up -d
+                    
+                    sleep 30
+                    
+                    docker-compose -f docker-compose.test.yml exec -T gateway curl -f http://localhost:8080/health
+                    docker-compose -f docker-compose.test.yml exec -T api curl -f http://localhost:3000/health
+                    
+                    docker run --rm --network ${COMPOSE_PROJECT_NAME}_default \
+                        -v ${PWD}/tests:/tests \
+                        postman/newman:latest \
+                        run /tests/integration-tests.json \
+                        --env-var baseUrl=http://gateway:8080
+                '''
+            }
+            post {
+                always {
+                    sh '''
+                        docker-compose -f docker-compose.test.yml logs
+                        docker-compose -f docker-compose.test.yml down -v
+                    '''
+                }
+            }
+        }
+        
+        stage('Security Scanning') {
+            agent any
+            parallel {
+                stage('Container Security') {
+                    steps {
+                        sh '''
+                            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+                                aquasec/trivy:latest image \
+                                --format json --output frontend-security.json \
+                                ${DOCKER_REGISTRY}/frontend:${IMAGE_TAG}
+                            
+                            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+                                aquasec/trivy:latest image \
+                                --format json --output api-security.json \
+                                ${DOCKER_REGISTRY}/api:${IMAGE_TAG}
+                            
+                            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+                                aquasec/trivy:latest image \
+                                --format json --output worker-security.json \
+                                ${DOCKER_REGISTRY}/worker:${IMAGE_TAG}
+                            
+                            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+                                aquasec/trivy:latest image \
+                                --format json --output gateway-security.json \
+                                ${DOCKER_REGISTRY}/gateway:${IMAGE_TAG}
+                        '''
+                        archiveArtifacts artifacts: '*-security.json'
+                    }
+                }
+                
+                stage('SAST Scan') {
+                    steps {
+                        unstash 'source'
+                        sh '''
+                            docker run --rm -v ${PWD}:/code \
+                                returntocorp/semgrep:latest \
+                                --config=auto --json --output=sast-results.json /code
+                        '''
+                        archiveArtifacts artifacts: 'sast-results.json'
+                    }
+                }
+                
+                stage('Dependency Check') {
+                    steps {
+                        unstash 'source'
+                        sh '''
+                            docker run --rm -v ${PWD}:/src \
+                                owasp/dependency-check:latest \
+                                --scan /src --format JSON --out /src/dependency-check-report.json
+                        '''
+                        archiveArtifacts artifacts: 'dependency-check-report.json'
+                    }
+                }
+            }
+        }
+        
+        stage('Performance Tests') {
+            agent any
+            steps {
+                unstash 'source'
+                sh '''
+                    export FRONTEND_IMAGE=${DOCKER_REGISTRY}/frontend:${IMAGE_TAG}
+                    export API_IMAGE=${DOCKER_REGISTRY}/api:${IMAGE_TAG}
+                    export WORKER_IMAGE=${DOCKER_REGISTRY}/worker:${IMAGE_TAG}
+                    export GATEWAY_IMAGE=${DOCKER_REGISTRY}/gateway:${IMAGE_TAG}
+                    
+                    docker-compose -f docker-compose.perf.yml up -d
+                    sleep 60
+                    
+                    docker run --rm --network ${COMPOSE_PROJECT_NAME}_default \
+                        -v ${PWD}/tests:/tests \
+                        grafana/k6:latest \
+                        run /tests/performance-test.js \
+                        --env BASE_URL=http://gateway:8080
+                    
+                    docker run --rm --network ${COMPOSE_PROJECT_NAME}_default \
+                        williamyeh/wrk:latest \
+                        wrk -t4 -c100 -d60s --latency http://gateway:8080/api/health
+                '''
+            }
+            post {
+                always {
+                    sh 'docker-compose -f docker-compose.perf.yml down -v'
+                }
+            }
+        }
+        
+        stage('Deploy to Staging') {
+            when {
+                anyOf {
+                    branch 'develop'
+                    branch 'main'
+                }
+            }
+            agent any
+            steps {
+                unstash 'source'
+                withCredentials([file(credentialsId: 'kubeconfig-staging', variable: 'KUBECONFIG')]) {
+                    sh '''
+                        kubectl create namespace demo-staging --dry-run=client -o yaml | kubectl apply -f -
+                        
+                        helm upgrade --install demo-microservices ./helm/microservices \
+                            --namespace demo-staging \
+                            --set global.imageTag=${IMAGE_TAG} \
+                            --set global.registry=${DOCKER_REGISTRY} \
+                            --set frontend.replicaCount=2 \
+                            --set api.replicaCount=2 \
+                            --set worker.replicaCount=1 \
+                            --set gateway.replicaCount=2 \
+                            --wait --timeout=600s
+                        
+                        kubectl -n demo-staging get pods,svc,ingress
+                    '''
+                }
+            }
+        }
+        
+        stage('E2E Tests on Staging') {
+            when {
+                anyOf {
+                    branch 'develop'
+                    branch 'main'
+                }
+            }
+            agent any
+            steps {
+                withCredentials([file(credentialsId: 'kubeconfig-staging', variable: 'KUBECONFIG')]) {
+                    sh '''
+                        STAGING_URL=$(kubectl -n demo-staging get ingress demo-gateway -o jsonpath='{.spec.rules[0].host}')
+                        
+                        docker run --rm \
+                            -v ${PWD}/tests:/tests \
+                            cypress/included:latest \
+                            --env baseUrl=https://${STAGING_URL} \
+                            --spec /tests/e2e/**/*.spec.js
+                    '''
+                }
+            }
+        }
+        
+        stage('Production Deployment') {
+            when {
+                branch 'main'
+            }
+            agent any
+            steps {
+                script {
+                    def deployInput = input(
+                        id: 'Deploy',
+                        message: 'Deploy microservices to production?',
+                        parameters: [
+                            choice(choices: ['Deploy', 'Abort'], description: 'Choose action', name: 'action'),
+                            string(defaultValue: '3', description: 'Frontend replicas', name: 'frontendReplicas'),
+                            string(defaultValue: '3', description: 'API replicas', name: 'apiReplicas'),
+                            string(defaultValue: '2', description: 'Worker replicas', name: 'workerReplicas')
+                        ]
+                    )
+                    
+                    if (deployInput.action != 'Deploy') {
+                        error('Production deployment aborted')
+                    }
+                    
+                    env.FRONTEND_REPLICAS = deployInput.frontendReplicas
+                    env.API_REPLICAS = deployInput.apiReplicas
+                    env.WORKER_REPLICAS = deployInput.workerReplicas
+                }
+                
+                withCredentials([file(credentialsId: 'kubeconfig-prod', variable: 'KUBECONFIG')]) {
+                    sh '''
+                        kubectl create namespace demo-prod --dry-run=client -o yaml | kubectl apply -f -
+                        
+                        helm upgrade --install demo-microservices ./helm/microservices \
+                            --namespace demo-prod \
+                            --set global.imageTag=${IMAGE_TAG} \
+                            --set global.registry=${DOCKER_REGISTRY} \
+                            --set frontend.replicaCount=${FRONTEND_REPLICAS} \
+                            --set api.replicaCount=${API_REPLICAS} \
+                            --set worker.replicaCount=${WORKER_REPLICAS} \
+                            --set gateway.replicaCount=3 \
+                            --set global.environment=production \
+                            --set global.resources.requests.memory=512Mi \
+                            --set global.resources.limits.memory=1Gi \
+                            --wait --timeout=900s
+                        
+                        kubectl -n demo-prod rollout status deployment/demo-frontend
+                        kubectl -n demo-prod rollout status deployment/demo-api
+                        kubectl -n demo-prod rollout status deployment/demo-worker
+                        kubectl -n demo-prod rollout status deployment/demo-gateway
+                    '''
+                }
+            }
+        }
+    }
+    
+    post {
+        always {
+            node('any') {
+                sh '''
+                    docker system prune -f
+                    docker volume prune -f
+                '''
+            }
+        }
+        success {
+            slackSend(
+                channel: '#deployments',
+                color: 'good',
+                message: "Microservices deployment successful: ${IMAGE_TAG} deployed to ${env.BRANCH_NAME == 'main' ? 'production' : 'staging'}"
+            )
+        }
+        failure {
+            slackSend(
+                channel: '#deployments',
+                color: 'danger',
+                message: "Microservices deployment failed: ${env.BUILD_URL}"
+            )
+        }
+    }
+}

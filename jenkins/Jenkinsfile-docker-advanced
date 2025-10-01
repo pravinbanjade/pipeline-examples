@@ -1,0 +1,199 @@
+pipeline {
+    agent {
+        docker {
+            image 'docker:27.0-dind'
+            args '-v /var/run/docker.sock:/var/run/docker.sock --privileged'
+        }
+    }
+    
+    environment {
+        DOCKER_REGISTRY = 'docker.io'
+        DOCKER_REPO = 'myorg/demo-app'
+        IMAGE_TAG = "${env.GIT_COMMIT.take(8)}-${env.BUILD_NUMBER}"
+        LATEST_TAG = 'latest'
+        DOCKER_BUILDKIT = '1'
+        REGISTRY_CREDS = credentials('docker-hub-creds')
+        TRIVY_CACHE_DIR = '/tmp/trivy-cache'
+    }
+    
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+        
+        stage('Setup Docker Buildx') {
+            steps {
+                sh '''
+                    docker buildx create --use --name multiarch-builder --driver docker-container
+                    docker buildx inspect --bootstrap
+                '''
+            }
+        }
+        
+        stage('Build Multi-arch Images') {
+            parallel {
+                stage('AMD64 Build') {
+                    steps {
+                        sh '''
+                            docker buildx build \
+                                --platform linux/amd64 \
+                                --target production \
+                                --tag ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG}-amd64 \
+                                --cache-from=type=registry,ref=${DOCKER_REGISTRY}/${DOCKER_REPO}:cache-amd64 \
+                                --cache-to=type=registry,ref=${DOCKER_REGISTRY}/${DOCKER_REPO}:cache-amd64,mode=max \
+                                --load \
+                                .
+                        '''
+                    }
+                }
+                stage('ARM64 Build') {
+                    steps {
+                        sh '''
+                            docker buildx build \
+                                --platform linux/arm64 \
+                                --target production \
+                                --tag ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG}-arm64 \
+                                --cache-from=type=registry,ref=${DOCKER_REGISTRY}/${DOCKER_REPO}:cache-arm64 \
+                                --cache-to=type=registry,ref=${DOCKER_REGISTRY}/${DOCKER_REPO}:cache-arm64,mode=max \
+                                --load \
+                                .
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('Test Images') {
+            parallel {
+                stage('Security Scan') {
+                    steps {
+                        sh '''
+                            mkdir -p ${TRIVY_CACHE_DIR}
+                            docker run --rm \
+                                -v /var/run/docker.sock:/var/run/docker.sock \
+                                -v ${TRIVY_CACHE_DIR}:/root/.cache/trivy \
+                                aquasec/trivy:latest image \
+                                --format json \
+                                --output trivy-report.json \
+                                --severity HIGH,CRITICAL \
+                                ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG}-amd64
+                        '''
+                        archiveArtifacts artifacts: 'trivy-report.json'
+                    }
+                }
+                stage('Container Structure Test') {
+                    steps {
+                        sh '''
+                            docker run --rm \
+                                -v /var/run/docker.sock:/var/run/docker.sock \
+                                -v ${PWD}:/workspace \
+                                gcr.io/gcp-runtimes/container-structure-test:latest \
+                                test --image ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG}-amd64 \
+                                --config /workspace/container-structure-test.yaml
+                        '''
+                    }
+                }
+                stage('Functional Test') {
+                    steps {
+                        sh '''
+                            docker run -d --name test-container -p 8080:3000 \
+                                ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG}-amd64
+                            sleep 10
+                            curl -f http://localhost:8080/health || exit 1
+                            docker stop test-container
+                            docker rm test-container
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('Registry Login') {
+            steps {
+                sh '''
+                    echo "${REGISTRY_CREDS_PSW}" | docker login ${DOCKER_REGISTRY} \
+                        -u "${REGISTRY_CREDS_USR}" --password-stdin
+                '''
+            }
+        }
+        
+        stage('Push Images') {
+            steps {
+                sh '''
+                    docker push ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG}-amd64
+                    docker push ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG}-arm64
+                '''
+            }
+        }
+        
+        stage('Create Manifest') {
+            steps {
+                sh '''
+                    docker manifest create ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG} \
+                        ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG}-amd64 \
+                        ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG}-arm64
+                    
+                    docker manifest annotate ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG} \
+                        ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG}-amd64 --arch amd64
+                    
+                    docker manifest annotate ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG} \
+                        ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG}-arm64 --arch arm64
+                    
+                    docker manifest push ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG}
+                '''
+            }
+        }
+        
+        stage('Tag Latest') {
+            when {
+                branch 'main'
+            }
+            steps {
+                sh '''
+                    docker manifest create ${DOCKER_REGISTRY}/${DOCKER_REPO}:${LATEST_TAG} \
+                        ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG}-amd64 \
+                        ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG}-arm64
+                    
+                    docker manifest push ${DOCKER_REGISTRY}/${DOCKER_REPO}:${LATEST_TAG}
+                '''
+            }
+        }
+        
+        stage('Image Signing') {
+            steps {
+                withCredentials([file(credentialsId: 'cosign-private-key', variable: 'COSIGN_PRIVATE_KEY')]) {
+                    sh '''
+                        export COSIGN_PASSWORD=""
+                        cosign sign --key ${COSIGN_PRIVATE_KEY} \
+                            ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG}
+                    '''
+                }
+            }
+        }
+    }
+    
+    post {
+        always {
+            sh '''
+                docker buildx rm multiarch-builder || true
+                docker system prune -f
+            '''
+        }
+        success {
+            slackSend(
+                channel: '#deployments',
+                color: 'good',
+                message: "Docker build successful: ${DOCKER_REGISTRY}/${DOCKER_REPO}:${IMAGE_TAG}"
+            )
+        }
+        failure {
+            slackSend(
+                channel: '#deployments',
+                color: 'danger',
+                message: "Docker build failed: ${env.BUILD_URL}"
+            )
+        }
+    }
+}

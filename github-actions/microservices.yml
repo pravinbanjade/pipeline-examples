@@ -1,0 +1,789 @@
+name: Microservices CI/CD
+
+on:
+  push:
+    branches: [ main, develop ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ${{ github.repository }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      frontend: ${{ steps.changes.outputs.frontend }}
+      api: ${{ steps.changes.outputs.api }}
+      worker: ${{ steps.changes.outputs.worker }}
+      gateway: ${{ steps.changes.outputs.gateway }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Detect changes
+        uses: dorny/paths-filter@v2
+        id: changes
+        with:
+          filters: |
+            frontend:
+              - 'frontend/**'
+              - 'package.json'
+            api:
+              - 'api/**'
+              - 'package.json'
+            worker:
+              - 'worker/**'
+              - 'requirements.txt'
+            gateway:
+              - 'gateway/**'
+              - 'go.mod'
+              - 'go.sum'
+
+  build-frontend:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tags }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Run tests
+        working-directory: frontend
+        run: |
+          npm run lint
+          npm run test -- --coverage --watchAll=false
+
+      - name: Build application
+        working-directory: frontend
+        run: npm run build
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/frontend
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,prefix={{branch}}-
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./frontend
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Upload coverage
+        uses: codecov/codecov-action@v4
+        with:
+          file: ./frontend/coverage/lcov.info
+          flags: frontend
+
+  build-api:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.api == 'true'
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: testdb
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+      redis:
+        image: redis:7
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tags }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: api/package-lock.json
+
+      - name: Install dependencies
+        working-directory: api
+        run: npm ci
+
+      - name: Run tests
+        working-directory: api
+        run: |
+          npm run lint
+          npm run test:unit -- --coverage
+          npm run test:integration
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/testdb
+          REDIS_URL: redis://localhost:6379
+
+      - name: Build application
+        working-directory: api
+        run: npm run build
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/api
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,prefix={{branch}}-
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./api
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Upload coverage
+        uses: codecov/codecov-action@v4
+        with:
+          file: ./api/coverage/lcov.info
+          flags: api
+
+  build-worker:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.worker == 'true'
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tags }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: worker/requirements.txt
+
+      - name: Install dependencies
+        working-directory: worker
+        run: |
+          pip install -r requirements.txt
+          pip install pytest pytest-cov flake8 mypy
+
+      - name: Run tests
+        working-directory: worker
+        run: |
+          flake8 .
+          mypy .
+          pytest --cov=. --cov-report=html --cov-report=xml
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/worker
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,prefix={{branch}}-
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./worker
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Upload coverage
+        uses: codecov/codecov-action@v4
+        with:
+          file: ./worker/coverage.xml
+          flags: worker
+
+  build-gateway:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.gateway == 'true'
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tags }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v4
+        with:
+          go-version: '1.21'
+          cache-dependency-path: gateway/go.sum
+
+      - name: Run tests
+        working-directory: gateway
+        run: |
+          go mod download
+          go vet ./...
+          go test -v -race -coverprofile=coverage.out ./...
+          go tool cover -html=coverage.out -o coverage.html
+
+      - name: Build binary
+        working-directory: gateway
+        run: go build -o gateway ./cmd/gateway
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/gateway
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,prefix={{branch}}-
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./gateway
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  security-scan:
+    runs-on: ubuntu-latest
+    needs: [build-frontend, build-api, build-worker, build-gateway]
+    if: always() && (needs.build-frontend.result == 'success' || needs.build-api.result == 'success' || needs.build-worker.result == 'success' || needs.build-gateway.result == 'success')
+    strategy:
+      matrix:
+        service: [frontend, api, worker, gateway]
+    steps:
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.service }}:${{ github.sha }}
+          format: 'sarif'
+          output: 'trivy-${{ matrix.service }}.sarif'
+
+      - name: Upload Trivy scan results
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: 'trivy-${{ matrix.service }}.sarif'
+
+  integration-test:
+    runs-on: ubuntu-latest
+    needs: [build-frontend, build-api, build-worker, build-gateway]
+    if: always() && (needs.build-frontend.result == 'success' || needs.build-api.result == 'success' || needs.build-worker.result == 'success' || needs.build-gateway.result == 'success')
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Compose
+        run: |
+          sudo curl -L "https://github.com/docker/compose/releases/download/v2.20.0/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
+          sudo chmod +x /usr/local/bin/docker-compose
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Start services
+        run: |
+          export FRONTEND_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/frontend:${{ github.sha }}
+          export API_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/api:${{ github.sha }}
+          export WORKER_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/worker:${{ github.sha }}
+          export GATEWAY_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/gateway:${{ github.sha }}
+          
+          docker-compose -f docker-compose.test.yml up -d
+          sleep 60
+
+      - name: Run integration tests
+        run: |
+          docker run --rm --network ${GITHUB_RUN_ID}_default \
+            -v $PWD/tests:/tests \
+            postman/newman:latest \
+            run /tests/microservices-integration.json \
+            --env-var baseUrl=http://gateway:8080
+
+      - name: Run contract tests
+        run: |
+          docker run --rm --network ${GITHUB_RUN_ID}_default \
+            -v $PWD/contracts:/contracts \
+            pactfoundation/pact-cli:latest \
+            pact-broker publish /contracts/pacts/ \
+            --consumer-app-version=${{ github.sha }} \
+            --broker-base-url=${{ secrets.PACT_BROKER_BASE_URL }} \
+            --broker-username=${{ secrets.PACT_BROKER_USERNAME }} \
+            --broker-password=${{ secrets.PACT_BROKER_PASSWORD }}
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker-compose -f docker-compose.test.yml down -v
+
+  deploy-dev:
+    runs-on: ubuntu-latest
+    needs: [integration-test, security-scan]
+    if: github.ref == 'refs/heads/develop'
+    environment:
+      name: development
+      url: https://dev.microservices.demo-app.com
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'v1.28.0'
+
+      - name: Configure kubectl
+        run: |
+          echo "${{ secrets.KUBECONFIG_DEV }}" | base64 -d > kubeconfig
+          export KUBECONFIG=kubeconfig
+
+      - name: Deploy to development
+        run: |
+          export KUBECONFIG=kubeconfig
+          
+          kubectl create namespace demo-microservices-dev --dry-run=client -o yaml | kubectl apply -f -
+          
+          kubectl create secret docker-registry regcred \
+            --namespace=demo-microservices-dev \
+            --docker-server=${{ env.REGISTRY }} \
+            --docker-username=${{ github.actor }} \
+            --docker-password=${{ secrets.GITHUB_TOKEN }} \
+            --dry-run=client -o yaml | kubectl apply -f -
+          
+          kubectl create configmap microservices-config \
+            --namespace=demo-microservices-dev \
+            --from-literal=FRONTEND_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/frontend:${{ github.sha }} \
+            --from-literal=API_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/api:${{ github.sha }} \
+            --from-literal=WORKER_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/worker:${{ github.sha }} \
+            --from-literal=GATEWAY_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/gateway:${{ github.sha }} \
+            --dry-run=client -o yaml | kubectl apply -f -
+          
+          kubectl apply -f k8s/dev/ -n demo-microservices-dev
+          
+          kubectl -n demo-microservices-dev rollout status deployment/frontend
+          kubectl -n demo-microservices-dev rollout status deployment/api
+          kubectl -n demo-microservices-dev rollout status deployment/worker
+          kubectl -n demo-microservices-dev rollout status deployment/gateway
+
+  e2e-test-dev:
+    runs-on: ubuntu-latest
+    needs: deploy-dev
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Playwright
+        run: |
+          npm install -g @playwright/test
+          npx playwright install --with-deps
+
+      - name: Run E2E tests
+        run: |
+          npx playwright test --config=playwright.config.microservices.js
+        env:
+          BASE_URL: https://dev.microservices.demo-app.com
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-test-results
+          path: |
+            test-results/
+            playwright-report/
+          retention-days: 7
+
+  deploy-staging:
+    runs-on: ubuntu-latest
+    needs: [integration-test, security-scan, e2e-test-dev]
+    if: github.ref == 'refs/heads/main'
+    environment:
+      name: staging
+      url: https://staging.microservices.demo-app.com
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v3
+        with:
+          version: '3.12.0'
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'v1.28.0'
+
+      - name: Configure kubectl
+        run: |
+          echo "${{ secrets.KUBECONFIG_STAGING }}" | base64 -d > kubeconfig
+          export KUBECONFIG=kubeconfig
+
+      - name: Deploy with Helm to staging
+        run: |
+          export KUBECONFIG=kubeconfig
+          
+          helm upgrade --install demo-microservices ./helm/microservices \
+            --namespace demo-microservices-staging \
+            --create-namespace \
+            --set global.imageTag=${{ github.sha }} \
+            --set global.registry=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }} \
+            --set frontend.replicaCount=2 \
+            --set api.replicaCount=2 \
+            --set worker.replicaCount=1 \
+            --set gateway.replicaCount=2 \
+            --wait --timeout=600s
+
+  performance-test-staging:
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup K6
+        run: |
+          curl -L https://github.com/grafana/k6/releases/latest/download/k6-linux-amd64.tar.gz | tar xz
+          sudo mv k6-*/k6 /usr/local/bin
+
+      - name: Run performance tests
+        run: |
+          k6 run --out json=performance-results.json tests/microservices-performance.js
+        env:
+          BASE_URL: https://staging.microservices.demo-app.com
+
+      - name: Upload performance results
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-results
+          path: performance-results.json
+          retention-days: 7
+
+  deploy-production:
+    runs-on: ubuntu-latest
+    needs: [deploy-staging, performance-test-staging]
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment:
+      name: production
+      url: https://microservices.demo-app.com
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v3
+        with:
+          version: '3.12.0'
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'v1.28.0'
+
+      - name: Configure kubectl
+        run: |
+          echo "${{ secrets.KUBECONFIG_PRODUCTION }}" | base64 -d > kubeconfig
+          export KUBECONFIG=kubeconfig
+
+      - name: Deploy with Helm to production
+        run: |
+          export KUBECONFIG=kubeconfig
+          
+          helm upgrade --install demo-microservices ./helm/microservices \
+            --namespace demo-microservices-prod \
+            --create-namespace \
+            --set global.imageTag=${{ github.sha }} \
+            --set global.registry=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }} \
+            --set frontend.replicaCount=3 \
+            --set api.replicaCount=5 \
+            --set worker.replicaCount=2 \
+            --set gateway.replicaCount=3 \
+            --set global.environment=production \
+            --set global.resources.requests.memory=512Mi \
+            --set global.resources.requests.cpu=250m \
+            --set global.resources.limits.memory=1Gi \
+            --set global.resources.limits.cpu=500m \
+            --set autoscaling.enabled=true \
+            --wait --timeout=900s
+
+  canary-deployment:
+    runs-on: ubuntu-latest
+    needs: deploy-production
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment:
+      name: production-canary
+      url: https://microservices.demo-app.com
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v3
+        with:
+          version: '3.12.0'
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'v1.28.0'
+
+      - name: Configure kubectl
+        run: |
+          echo "${{ secrets.KUBECONFIG_PRODUCTION }}" | base64 -d > kubeconfig
+          export KUBECONFIG=kubeconfig
+
+      - name: Deploy canary
+        run: |
+          export KUBECONFIG=kubeconfig
+          
+          helm upgrade --install demo-microservices-canary ./helm/microservices \
+            --namespace demo-microservices-prod \
+            --set global.imageTag=${{ github.sha }} \
+            --set global.registry=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }} \
+            --set nameOverride=demo-microservices-canary \
+            --set frontend.replicaCount=1 \
+            --set api.replicaCount=1 \
+            --set worker.replicaCount=1 \
+            --set gateway.replicaCount=1 \
+            --wait --timeout=600s
+
+      - name: Configure traffic splitting
+        run: |
+          export KUBECONFIG=kubeconfig
+          
+          cat <<EOF | kubectl apply -f -
+          apiVersion: networking.istio.io/v1beta1
+          kind: VirtualService
+          metadata:
+            name: microservices-canary
+            namespace: demo-microservices-prod
+          spec:
+            hosts:
+            - microservices.demo-app.com
+            http:
+            - match:
+              - headers:
+                  canary:
+                    exact: "true"
+              route:
+              - destination:
+                  host: demo-microservices-canary-gateway
+            - route:
+              - destination:
+                  host: demo-microservices-gateway
+                weight: 95
+              - destination:
+                  host: demo-microservices-canary-gateway
+                weight: 5
+          EOF
+
+  chaos-testing:
+    runs-on: ubuntu-latest
+    needs: deploy-production
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'v1.28.0'
+
+      - name: Configure kubectl
+        run: |
+          echo "${{ secrets.KUBECONFIG_PRODUCTION }}" | base64 -d > kubeconfig
+          export KUBECONFIG=kubeconfig
+
+      - name: Install Chaos Mesh
+        run: |
+          export KUBECONFIG=kubeconfig
+          curl -sSL https://mirrors.chaos-mesh.org/v2.5.0/install.sh | bash
+
+      - name: Run chaos experiments
+        run: |
+          export KUBECONFIG=kubeconfig
+          
+          cat <<EOF | kubectl apply -f -
+          apiVersion: chaos-mesh.org/v1alpha1
+          kind: PodChaos
+          metadata:
+            name: pod-kill-experiment
+            namespace: demo-microservices-prod
+          spec:
+            action: pod-kill
+            mode: one
+            selector:
+              namespaces:
+                - demo-microservices-prod
+              labelSelectors:
+                app: demo-api
+            scheduler:
+              cron: "@every 5m"
+          EOF
+          
+          sleep 300
+          
+          kubectl delete podchaos pod-kill-experiment -n demo-microservices-prod
+
+  monitoring-setup:
+    runs-on: ubuntu-latest
+    needs: deploy-production
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'v1.28.0'
+
+      - name: Configure kubectl
+        run: |
+          echo "${{ secrets.KUBECONFIG_PRODUCTION }}" | base64 -d > kubeconfig
+          export KUBECONFIG=kubeconfig
+
+      - name: Verify monitoring stack
+        run: |
+          export KUBECONFIG=kubeconfig
+          
+          kubectl -n monitoring get pods
+          kubectl -n istio-system get pods
+          
+          kubectl -n demo-microservices-prod get servicemonitors
+          kubectl -n demo-microservices-prod get destinationrules
+          kubectl -n demo-microservices-prod get virtualservices
+
+  cleanup:
+    runs-on: ubuntu-latest
+    needs: [deploy-production]
+    if: always()
+    steps:
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Clean up old images
+        run: |
+          SERVICES="frontend api worker gateway"
+          for service in $SERVICES; do
+            PACKAGE_NAME=$(echo ${{ github.repository }}/$service | tr '[:upper:]' '[:lower:]')
+            
+            gh api --method GET /user/packages/container/$PACKAGE_NAME/versions \
+              --jq '.[] | select(.metadata.container.tags | length == 0) | .id' \
+              | head -n 5 \
+              | xargs -I {} gh api --method DELETE /user/packages/container/$PACKAGE_NAME/versions/{}
+          done
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  notify:
+    runs-on: ubuntu-latest
+    needs: [deploy-dev, deploy-staging, deploy-production, chaos-testing]
+    if: always()
+    steps:
+      - name: Notify Slack
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          channel: '#deployments'
+          text: |
+            Microservices deployment completed
+            Services: Frontend, API, Worker, Gateway
+            Tag: ${{ github.sha }}
+            Environment: ${{ github.ref == 'refs/heads/develop' && 'development' || github.ref == 'refs/heads/main' && 'staging' || 'production' }}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK }}
